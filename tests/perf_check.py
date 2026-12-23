@@ -46,7 +46,8 @@ def main():
     print('Blood release heap allocations / bytes / buffer copies (65536 -> 131072 rows)')
     # Compiling the general matcher and capture machine costs more once
     # per process. Doubling the input must still leave all counters flat.
-    compile_limits = {'ere-alt': (416, 48), 'utf8-ere': (272, 16)}
+    compile_limits = {'ere-alt': (416, 48), 'utf8-ere': (272, 16),
+                      'ere-branch': (416, 56), 'utf8-branch': (272, 16)}
     failed = []
     for case, small, large in zip(cases, *results):
         print(f'{case[0]:10s} {small} -> {large}')
