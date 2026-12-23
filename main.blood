@@ -8,24 +8,25 @@ priv fn flush_prior(mut out: Output) needs { std.sys.Stdio, std.sys.Fs } {
 
 priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matcher: Matcher,
     mut files: Vec<Destination>, mut out: Output, mut quit: bool) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process, std.sys.Random } {
     let input = new_input()
     input.utf8 = out.utf8
     input.delimiter = out.delimiter
     input.unbuffered = opts.unbuffered
     input.follow = opts.follow
+    let txn = new_inplace_txn()
     if opts.inplace {
         let path = if opts.follow {
             let .Some(target) = resolve_path(operands[0], input.utf8) else { return 4 }
             input.resolved = target.clone()
             target
         } else { operands[0].clone() }
-        match start_inplace(path, opts.suffix, input.utf8, opts.gnu_cli) {
+        match start_inplace(path, opts.suffix, input.utf8, opts.gnu_cli, mut txn) {
             .Opened(raw) => out.sink = .InPlace(raw),
             .Unreadable => return 2,
             .Refused => return 4,
         }
-        input.source = .File(InPlace.take_input())
+        input.source = .File(inplace_take_input(mut txn))
         input.next = 1
     }
     let status: u8 = try {
@@ -60,7 +61,7 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
     close_readers(mut out)
     quit = input.quit
     if opts.inplace {
-        let finished = finish_inplace(status == 0 && !input.failed)
+        let finished = finish_inplace(status == 0 && !input.failed, mut txn)
         out.sink = .Standard
         if !finished { return 2 }
         out.pending_lf = false
@@ -70,7 +71,7 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
 }
 
 priv fn run(script: Script, opts: Options, mut matcher: Matcher, mut files: Vec<Destination>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process, std.sys.Random } {
     let out = Output { readers: [], data: std.bytes.Bytes.new(),
         dest_buf: std.bytes.Bytes.new(), direct: opts.lazy || opts.unbuffered, queued: [], utf8: utf8_locale(),
         dialect: opts.dialect, delimiter: if opts.zero { 0 } else { '\n' } }
@@ -89,7 +90,7 @@ priv fn run(script: Script, opts: Options, mut matcher: Matcher, mut files: Vec<
     status
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Random } {
     provide { Rx, Characters, InPlace } {
         Rx.init_locale()
         let utf8 = utf8_locale()

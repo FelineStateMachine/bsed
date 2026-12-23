@@ -1,11 +1,10 @@
 namespace bsed
 
+// Minimal libc primitives not exposed by std.os; all transaction logic is
+// implemented in pure Blood in inplace_fs.blood.
 priv extern service InPlace {
-    fn resolve(path: [u8], mut out: [u8]) -> i32 fails { std.os.Errno } = "bsed_inplace_resolve"
-    fn start(path: [u8], backup: [u8]) -> i32 fails { std.os.Errno } = "bsed_inplace_start"
-    fn stage() -> i32 = "bsed_inplace_stage"
-    fn take_input() -> i32 = "bsed_inplace_take_input"
-    fn finish(commit: bool) -> i32 fails { std.os.Errno } = "bsed_inplace_finish"
+    fn readlink(path: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink"
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
 }
 
 // Return the final symlink target as internal path text, preserving raw
@@ -13,7 +12,7 @@ priv extern service InPlace {
 priv fn resolve_path(path: str, utf8: bool) -> Option<str> needs { std.sys.Stdio, std.os.Libc, InPlace } {
     let raw = os_path(path, utf8)
     let out = std.bytes.Bytes.zeroed(4096)
-    let n = try { InPlace.resolve(raw.view_of(), mut out.slice_mut(0, 4096))? } catch {
+    let n = try { inplace_resolve(raw.view_of(), mut out.slice_mut(0, 4096))? } catch {
         err => {
             if err.code == std.os.ELOOP {
                 std.sys.Stdio.eprintln("sed: couldn't follow symlink ${terminal_text(raw.view_of())}: ${err.message()}")
@@ -68,20 +67,10 @@ priv enum InplaceStage {
     Temp
 }
 
-// C reports the failing step of start() as a stage code.
-priv fn failure_stage(code: i32) -> InplaceStage {
-    match code {
-        3 => .NotRegular,
-        5 => .Backup,
-        6 => .Temp,
-        _ => .Unreadable,
-    }
-}
-
 // On success take_input transfers the validated read fd to Input. The
 // returned output fd is borrowed until finish_inplace (including on error).
-priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> StartOutcome
-    needs { std.sys.Stdio, std.os.Libc, InPlace } {
+priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool, mut txn: InPlaceTxn) -> StartOutcome
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Random } {
     let name = os_path(path, utf8)
     let extension = os_path(suffix, utf8)
     let .Some(backup) = backup_name(name.view_of(), extension.view_of(), gnu) else {
@@ -89,11 +78,11 @@ priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> StartOut
         return .Refused
     }
     try {
-        let raw = InPlace.start(name.view_of(), backup.view_of())?
+        let raw = inplace_start(mut txn, name.view_of(), backup.view_of())?
         .Opened(raw)
     } catch {
         err => {
-            let stage = failure_stage(InPlace.stage())
+            let stage = txn.stage
             let backup_path = std.path.OsPath.from_bytes(backup.view_of())
             // Only the no-follow stat of the final component distinguishes a
             // symlink this way. ELOOP while pinning the parent is not a hint.
@@ -128,9 +117,9 @@ priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> StartOut
     }
 }
 
-priv fn finish_inplace(commit: bool) -> bool needs { std.sys.Stdio, std.os.Libc, InPlace } {
+priv fn finish_inplace(commit: bool, mut txn: InPlaceTxn) -> bool needs { std.sys.Stdio, std.os.Libc, InPlace, std.sys.Random } {
     try {
-        let _ = InPlace.finish(commit)?
+        inplace_finish(mut txn, commit)?
         true
     } catch {
         err => {
@@ -140,12 +129,10 @@ priv fn finish_inplace(commit: bool) -> bool needs { std.sys.Stdio, std.os.Libc,
     }
 }
 
-test "in-place stage codes map to typed diagnostics" {
-    assert failure_stage(3) is .NotRegular
-    assert failure_stage(5) is .Backup
-    assert failure_stage(6) is .Temp
-    assert failure_stage(1) is .Unreadable
-    assert failure_stage(0) is .Unreadable
+test "in-place transaction starts with no borrowed descriptors" {
+    let txn = new_inplace_txn()
+    assert txn.stage is .Unreadable && txn.input == -1 && txn.output == -1
+    assert txn.source.dir == -1 && txn.backup.dir == -1
 }
 
 test "in-place backup templates interpolate operand bytes only in GNU mode" {

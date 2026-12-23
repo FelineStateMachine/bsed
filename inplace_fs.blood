@@ -1,0 +1,366 @@
+namespace bsed
+
+// Pure Blood in-place edit transaction. All path operations use pinned parent
+// directories and raw byte names; only the few libc calls std.os does not
+// expose stay in the typed extern service InPlace.
+
+priv struct InPlacePin {
+    dir: i32 = -1
+    name: std.bytes.Bytes
+}
+
+priv struct InPlaceTxn {
+    source: InPlacePin
+    backup: InPlacePin
+    input: i32 = -1
+    output: i32 = -1
+    original: std.sys.CStat
+    created: std.sys.CStat
+    temp: std.bytes.Bytes
+    stage: InplaceStage = .Unreadable
+}
+
+priv fn new_inplace_txn() -> InPlaceTxn {
+    InPlaceTxn {
+        source: InPlacePin { dir: -1, name: std.bytes.Bytes.new() },
+        backup: InPlacePin { dir: -1, name: std.bytes.Bytes.new() },
+        input: -1,
+        output: -1,
+        original: std.sys.zero_stat(),
+        created: std.sys.zero_stat(),
+        temp: std.bytes.Bytes.new(),
+        stage: .Unreadable,
+    }
+}
+
+priv fn inplace_path_max() -> u64 {
+    if std.os.macos() { 1024 } else { 4096 }
+}
+
+priv fn inplace_errno(code: i32) -> std.os.Errno {
+    std.os.Errno { code: code }
+}
+
+priv fn same_stat(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+priv fn is_regular_stat(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st) & 0o170000u16) == 0o100000u16
+}
+
+priv fn is_symlink_stat(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st) & 0o170000u16) == 0o120000u16
+}
+
+priv fn close_raw_quiet(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 { std.os.close_quiet(std.os.from_raw(raw)) }
+}
+
+priv fn reset_inplace(mut txn: InPlaceTxn) needs { std.os.Libc } {
+    if txn.input >= 0 { close_raw_quiet(txn.input); txn.input = -1 }
+    if txn.output >= 0 { close_raw_quiet(txn.output); txn.output = -1 }
+    if txn.backup.dir >= 0 { close_raw_quiet(txn.backup.dir); txn.backup.dir = -1 }
+    if txn.source.dir >= 0 { close_raw_quiet(txn.source.dir); txn.source.dir = -1 }
+}
+
+priv fn last_slash(bytes: [u8]) -> Option<u64> {
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == '/' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pin_dir(mut entry: InPlacePin, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let limit = inplace_path_max()
+    if bytes.len() >= limit { fail inplace_errno(std.os.ENAMETOOLONG) }
+    if bytes.len() == 0 || std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() ||
+        bytes[bytes.len() - 1] == '/' {
+        fail inplace_errno(std.os.EINVAL)
+    }
+    let slash = last_slash(bytes)
+    let start = if slash is .Some(i) { i + 1 } else { 0 }
+    entry.dir = -1
+    entry.name.clear()
+    entry.name.push_bytes(bytes[start..bytes.len()])
+    let opened: i32 = if slash is .Some(i) {
+        let d = std.os.DirFd.open_dir_bytes(bytes[0..i + 1])?
+        std.os.DirFd.into_raw(move d)
+    } else {
+        let d = std.os.DirFd.open_dir_bytes(b".")?
+        std.os.DirFd.into_raw(move d)
+    }
+    entry.dir = opened
+}
+
+priv fn open_at_raw(dir_raw: i32, name: [u8], flags: i32, mode: u32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let d = std.os.DirFd.from_raw(dir_raw)
+    defer { let _ = std.os.DirFd.into_raw(move d) }
+    let fd = d.open_at_bytes(name, flags, mode)?
+    std.os.into_raw(move fd)
+}
+
+priv fn fstat_fd_raw(raw: i32) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    fd.fstat()?
+}
+
+priv fn fstatat_raw(dir_raw: i32, name: [u8]) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    let d = std.os.DirFd.from_raw(dir_raw)
+    defer { let _ = std.os.DirFd.into_raw(move d) }
+    d.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+}
+
+priv fn verify_at(dir_raw: i32, name: [u8], expected: std.sys.CStat) needs { std.os.Libc } fails { std.os.Errno } {
+    let current = fstatat_raw(dir_raw, name)?
+    if !same_stat(current, expected) { fail inplace_errno(std.os.EBUSY) }
+}
+
+priv fn unlink_at_raw(dir_raw: i32, name: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let d = std.os.DirFd.from_raw(dir_raw)
+    defer { let _ = std.os.DirFd.into_raw(move d) }
+    d.unlink_at_bytes(name, 0)?
+}
+
+priv fn unlink_at_code(dir_raw: i32, name: [u8]) -> i32 needs { std.os.Libc } {
+    try {
+        unlink_at_raw(dir_raw, name)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+priv fn unlink_at_quiet(dir_raw: i32, name: [u8]) needs { std.os.Libc } {
+    if dir_raw < 0 { return }
+    let _ = unlink_at_code(dir_raw, name)
+}
+
+priv fn rename_at_raw(old_dir: i32, old_name: [u8], new_dir: i32, new_name: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let od = std.os.DirFd.from_raw(old_dir)
+    defer { let _ = std.os.DirFd.into_raw(move od) }
+    let nd = std.os.DirFd.from_raw(new_dir)
+    defer { let _ = std.os.DirFd.into_raw(move nd) }
+    od.rename_at_bytes(old_name, nd, new_name)?
+}
+
+priv fn link_at_raw(old_dir: i32, old_name: [u8], new_dir: i32, new_name: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let od = std.os.DirFd.from_raw(old_dir)
+    defer { let _ = std.os.DirFd.into_raw(move od) }
+    let nd = std.os.DirFd.from_raw(new_dir)
+    defer { let _ = std.os.DirFd.into_raw(move nd) }
+    od.link_at_bytes(old_name, nd, new_name, 0)?
+}
+
+priv fn random_name(mut out: std.bytes.Bytes) needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let nonce: u64 = 0
+    let shift: u64 = 0
+    for b in raw {
+        nonce |= b.to_u64() << shift
+        shift += 8
+    }
+    out.clear()
+    out.push_str(".bsed-")
+    out.push_hex(nonce, 16, .Lower)
+}
+
+priv fn readlink_bytes(path: [u8], mut buf: [u8]) -> i64 needs { InPlace } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let c = try {
+            std.ffi.CStr.from_bytes(path)?
+        } catch {
+            std.Malformed { .. } => fail inplace_errno(std.os.EINVAL),
+        }
+        InPlace.readlink(c, mut buf)?
+    }
+}
+
+priv fn inplace_resolve(bytes: [u8], mut out: [u8]) -> i32 needs { InPlace } fails { std.os.Errno } {
+    let limit = inplace_path_max()
+    if bytes.len() >= limit { fail inplace_errno(std.os.ENAMETOOLONG) }
+    if bytes.len() == 0 || std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
+        fail inplace_errno(std.os.EINVAL)
+    }
+    let path = std.bytes.Bytes.with_capacity(limit)
+    path.push_bytes(bytes)
+    let target = std.bytes.Bytes.zeroed(limit)
+    let links: u64 = 0
+    loop {
+        let n: i64 = try {
+            readlink_bytes(path.view_of(), mut target.slice_mut(0, limit))?
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EINVAL { fail inplace_errno(code) }
+                let len = path.len()
+                if len > out.len() { fail inplace_errno(std.os.ENAMETOOLONG) }
+                let _ = std.slice.copy_bytes(mut out, path.view_of())
+                return len.to_i32()
+            },
+        }
+        if links >= 40 { fail inplace_errno(std.os.ELOOP) }
+        links += 1
+        let count = n.to_u64()
+        if count > limit { fail inplace_errno(std.os.ENAMETOOLONG) }
+        let target_bytes = target.view_of()
+        let absolute = count > 0 && target_bytes[0] == '/'
+        let path_bytes = path.view_of()
+        let slash = last_slash(path_bytes)
+        let dirlen = if !absolute && slash is .Some(i) { i + 1 } else { 0 }
+        if dirlen + count >= limit { fail inplace_errno(std.os.ENAMETOOLONG) }
+        path.resize(dirlen, 0)
+        path.push_bytes(target_bytes[..count])
+    }
+}
+
+priv fn prepare_inplace(txn: InPlaceTxn) needs { InPlace, std.os.Libc } fails { std.os.Errno } {
+    let current = fstatat_raw(txn.source.dir, txn.source.name.view_of())?
+    let now = std.sys.stat_ctime(current)
+    let then = std.sys.stat_ctime(txn.original)
+    let changed = now.nsec != then.nsec
+    if changed || !same_stat(current, txn.original) || now.sec != then.sec ||
+        std.sys.stat_size(current) != std.sys.stat_size(txn.original) ||
+        std.sys.stat_mode(current) != std.sys.stat_mode(txn.original) {
+        fail inplace_errno(std.os.EBUSY)
+    }
+    verify_at(txn.source.dir, txn.temp.view_of(), txn.created)?
+    let uid = std.sys.stat_uid(txn.original)
+    let gid = std.sys.stat_gid(txn.original)
+    if uid != std.sys.stat_uid(txn.created) || gid != std.sys.stat_gid(txn.created) {
+        let _ = InPlace.fchown(txn.output, uid, gid)?
+    }
+    std.os.fchmod(txn.output, (std.sys.stat_mode(txn.original) & 0o777u16).to_u32())?
+    let _ = std.os.Libc.fsync(txn.output)?
+}
+
+priv fn make_backup(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc } fails { std.os.Errno } {
+    let prior_opt: Option<std.sys.CStat> = try {
+        .Some(fstatat_raw(txn.backup.dir, txn.backup.name.view_of())?)
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { .None } else { fail inplace_errno(code) }
+        },
+    }
+    if prior_opt is .Some(prior) {
+        if same_stat(txn.original, prior) { return }
+        if same_stat(txn.created, prior) || (!is_regular_stat(prior) && !is_symlink_stat(prior)) {
+            fail inplace_errno(std.os.EINVAL)
+        }
+    }
+    let stage = std.bytes.Bytes.with_capacity(24)
+    random_name(mut stage)?
+    link_at_raw(txn.source.dir, txn.source.name.view_of(), txn.source.dir, stage.view_of())?
+    let saved: i32 = 0
+    let linked: bool = try {
+        verify_at(txn.source.dir, stage.view_of(), txn.original)?
+        rename_at_raw(txn.source.dir, stage.view_of(), txn.backup.dir, txn.backup.name.view_of())?
+        true
+    } catch {
+        std.os.Errno { code } => { saved = code; false },
+    }
+    if linked { return }
+    let verified: bool = try {
+        verify_at(txn.source.dir, stage.view_of(), txn.original)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if verified {
+        let _ = unlink_at_code(txn.source.dir, stage.view_of())
+    }
+    fail inplace_errno(saved)
+}
+
+priv fn install_inplace(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc } fails { std.os.Errno } {
+    if txn.backup.dir >= 0 { make_backup(txn)? }
+    verify_at(txn.source.dir, txn.source.name.view_of(), txn.original)?
+    verify_at(txn.source.dir, txn.temp.view_of(), txn.created)?
+    rename_at_raw(txn.source.dir, txn.temp.view_of(), txn.source.dir, txn.source.name.view_of())?
+}
+
+priv fn inplace_start(mut txn: InPlaceTxn, path: [u8], dest: [u8]) -> i32 needs { std.sys.Random, std.os.Libc } fails { std.os.Errno } {
+    if txn.output >= 0 { fail inplace_errno(std.os.EBUSY) }
+    txn.stage = .Unreadable
+    let saved: i32 = 0
+    let ok: bool = try {
+        pin_dir(mut txn.source, path)?
+        let original = fstatat_raw(txn.source.dir, txn.source.name.view_of())?
+        txn.original = original
+        txn.stage = .NotRegular
+        if !is_regular_stat(original) {
+            let code = if is_symlink_stat(original) { std.os.ELOOP } else { std.os.EINVAL }
+            fail inplace_errno(code)
+        }
+        txn.stage = .Unreadable
+        let input_raw = open_at_raw(txn.source.dir, txn.source.name.view_of(),
+            std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+        txn.input = input_raw
+        let opened = fstat_fd_raw(input_raw)?
+        if !same_stat(opened, txn.original) { fail inplace_errno(std.os.EBUSY) }
+        if dest.len() > 0 {
+            txn.stage = .Backup
+            pin_dir(mut txn.backup, dest)?
+        }
+        txn.stage = .Temp
+        random_name(mut txn.temp)?
+        let output_raw = open_at_raw(txn.source.dir, txn.temp.view_of(),
+            std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
+        txn.output = output_raw
+        let created = fstat_fd_raw(output_raw)?
+        txn.created = created
+        true
+    } catch {
+        std.os.Errno { code } => { saved = code; false },
+    }
+    if !ok {
+        if txn.output >= 0 { unlink_at_quiet(txn.source.dir, txn.temp.view_of()) }
+        reset_inplace(mut txn)
+        fail inplace_errno(saved)
+    }
+    txn.output
+}
+
+priv fn inplace_take_input(mut txn: InPlaceTxn) -> i32 {
+    let fd = txn.input
+    txn.input = -1
+    fd
+}
+
+priv fn inplace_finish(mut txn: InPlaceTxn, commit: bool) needs { std.sys.Random, std.os.Libc, InPlace } fails { std.os.Errno } {
+    if txn.output < 0 { fail inplace_errno(std.os.EBADF) }
+    let saved: i32 = 0
+    if commit {
+        try { prepare_inplace(txn)? } catch {
+            std.os.Errno { code } => saved = code,
+        }
+    }
+    let fd = std.os.from_raw(txn.output)
+    try {
+        std.os.close(move fd)?
+    } catch {
+        std.os.Errno { code } => { if saved == 0 { saved = code } },
+    }
+    txn.output = -1
+    if commit && saved == 0 {
+        try {
+            install_inplace(txn)?
+        } catch {
+            std.os.Errno { code } => { saved = code },
+        }
+    }
+    if !commit || saved != 0 {
+        let cleanup_err: i32 = try {
+            verify_at(txn.source.dir, txn.temp.view_of(), txn.created)?
+            unlink_at_raw(txn.source.dir, txn.temp.view_of())?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if saved == 0 && cleanup_err != 0 { saved = cleanup_err }
+    }
+    reset_inplace(mut txn)
+    if saved != 0 { fail inplace_errno(saved) }
+}
