@@ -67,14 +67,18 @@ priv fn unit_count(bytes: [u8]) -> u64 {
     count
 }
 
-priv fn compile_units(from: [u8], to: [u8], overwrite: bool) -> Vec<UnitMap> {
+priv fn compile_units(from: [u8], to: [u8], overwrite: bool) -> TranslationMap {
     let units: Vec<UnitMap> = []
     let index: Map<u32, u64> = Map.new()
     let at: u64 = 0
     let dest: u64 = 0
+    let same_width = true
     while at < from.len() {
+        let begin = at
+        let other = dest
         let key = next_unit(from, mut at)
         let value = next_unit(to, mut dest)
+        if at - begin != dest - other { same_width = false }
         if index.lookup(key) is .Some(i) {
             if overwrite { units[i].to = value }
         } else {
@@ -83,7 +87,15 @@ priv fn compile_units(from: [u8], to: [u8], overwrite: bool) -> Vec<UnitMap> {
         }
     }
     units.sort()
-    units
+    if !same_width { return .Units(move units) }
+    // Equal-width output cannot overwrite unread bytes. Compile the ASCII
+    // portion once, after resolving the dialect's duplicate-key priority.
+    let ascii: [u8; 128] = [0; 128]
+    for i in 0..128 { ascii[i] = i.to_u8() }
+    for unit in units {
+        if unit.from < 128 { ascii[unit.from.to_u64()] = unit_byte(unit.to) }
+    }
+    .InPlace(move units, ascii)
 }
 
 priv fn compile_translation(move parts: TranslationParts, utf8: bool, raw_script: bool, dialect: Dialect) -> Translation {
@@ -91,14 +103,14 @@ priv fn compile_translation(move parts: TranslationParts, utf8: bool, raw_script
     let map: TranslationMap = if raw_script {
         let source = decode_bytes(from)
         let target = decode_bytes(to)
-        .Units(compile_units(source.view_of(), target.view_of(), false))
+        compile_units(source.view_of(), target.view_of(), false)
     } else if utf8 && std.bytes.find_non_ascii(from, 0, from.len()) == from.len() &&
         std.bytes.find_non_ascii(to, 0, to.len()) == to.len() {
         // An ASCII byte cannot be part of a multibyte scalar, even if
         // the input contains malformed sequences elsewhere.
         .Bytes(compile_byte_table(from, to, dialect is .Bsd))
     } else if utf8 {
-        .Units(compile_units(from, to, dialect is .Bsd))
+        compile_units(from, to, dialect is .Bsd)
     } else {
         let source = decode_bytes(from)
         let target = decode_bytes(to)
@@ -129,6 +141,32 @@ priv fn emit_unit(value: u32, mut out: std.bytes.Bytes) {
     else { let _ = out.push_scalar(value) }
 }
 
+// One encoded byte: ASCII or a malformed-byte sentinel.
+priv fn unit_byte(value: u32) -> u8 {
+    if value < 128 { value.to_u8() } else { (value - 1114112).to_u8() }
+}
+
+priv fn translate_in_place(mut line: [u8], units: [UnitMap], ascii: [u8]) {
+    let at: u64 = 0
+    while at < line.len() {
+        let b = line[at]
+        if b < 128 {
+            line[at] = ascii[b.to_u64()]
+            at += 1
+        } else if (try std.bytes.decode_utf8_at(line, at)) is .Ok(d) {
+            let value = lookup_unit(units, d.c)
+            if value != d.c {
+                let written = std.bytes.encode_utf8_at(mut line, at, value) ?? 0
+                assert written == d.len
+            }
+            at += d.len
+        } else {
+            line[at] = unit_byte(lookup_unit(units, 1114112 + b.to_u32()))
+            at += 1
+        }
+    }
+}
+
 priv fn translate_units(line: [u8], units: [UnitMap], mut out: std.bytes.Bytes) {
     out.clear()
     let at: u64 = 0
@@ -155,6 +193,10 @@ priv fn apply_translation(translation: Translation, mut line: std.bytes.Bytes, m
             let len = line.len()
             let bytes = line.slice_mut(0, len)
             for b in mut bytes { b = table[b.to_u64()] }
+        },
+        .InPlace(units, ascii) => {
+            let len = line.len()
+            translate_in_place(mut line.slice_mut(0, len), units, ascii)
         },
         .Units(units) => {
             translate_units(line, units, mut scratch)
@@ -322,4 +364,50 @@ test "translation uses bytes in C and scalars in UTF-8" {
     translated(compile_translation(move parts, false, true, .Gnu), line, mut out)
     let expected2: [u8; 2] = [97, 166]
     assert std.bytes.eq(out, expected2)
+}
+
+test "translation preserves mixed ASCII and Unicode bytes including malformed input" {
+    let out = std.bytes.Bytes.new()
+    let mixed: [u8; 20] = ['a', 'e', 0xC3, 0xA9, ' ', 0xCE, 0xB2, ' ', 0xF0, 0x9F, 0x99, 0x82, 0, 0xFF, 'e', 0xC3, 0x28, 0xC3, 0xA9, 'a']
+    let parts = TranslationParts { from: "aeéβ🙂", to: "bZαç🙃" }
+    translated(compile_translation(move parts, true, false, .Posix), mixed, mut out)
+    let expected: [u8; 20] = ['b', 'Z', 0xCE, 0xB1, ' ', 0xC3, 0xA7, ' ', 0xF0, 0x9F, 0x99, 0x83, 0, 0xFF, 'Z', 0xC3, 0x28, 0xCE, 0xB1, 'b']
+    assert std.bytes.eq(out, expected)
+    out.clear()
+    let parts2 = TranslationParts { from: "aéβ", to: "λBB" }
+    translated(compile_translation(move parts2, true, false, .Posix), mixed, mut out)
+    let expected2: [u8; 19] = [0xCE, 0xBB, 'e', 'B', ' ', 'B', ' ', 0xF0, 0x9F, 0x99, 0x82, 0, 0xFF, 'e', 0xC3, 0x28, 'B', 0xCE, 0xBB]
+    assert std.bytes.eq(out, expected2)
+}
+
+test "translation malformed bytes map independently and do not cascade" {
+    let out = std.bytes.Bytes.new()
+    let raw = encode_bytes([255, 128, 195])
+    let raw_to = encode_bytes([97, 98, 195])
+    let parts = TranslationParts { from: raw, to: raw_to }
+    let mapping = compile_translation(move parts, true, true, .Posix)
+    let line: [u8; 4] = [255, 128, 195, 255]
+    translated(mapping, line, mut out)
+    let expected: [u8; 4] = ['a', 'b', 195, 'a']
+    assert std.bytes.eq(out, expected)
+    out.clear()
+    let parts2 = TranslationParts { from: "ab", to: "bc" }
+    translated(compile_translation(move parts2, true, false, .Posix), "ab", mut out)
+    assert std.bytes.eq(out, "bc")
+}
+
+test "translation same-width three- and four-byte scalars and ASCII-to-malformed" {
+    let out = std.bytes.Bytes.new()
+    let parts = TranslationParts { from: "aéβ中🙂", to: "Zαç文🙃" }
+    translated(compile_translation(move parts, true, false, .Posix), "aéβ中🙂!", mut out)
+    assert std.bytes.eq(out, "Zαç文🙃!")
+    out.clear()
+    let from = encode_bytes([97])
+    let to = encode_bytes([255])
+    let parts2 = TranslationParts { from, to }
+    let mapping = compile_translation(move parts2, true, true, .Posix)
+    let line: [u8; 2] = ['a', 'b']
+    translated(mapping, line, mut out)
+    let expected: [u8; 2] = [255, 'b']
+    assert std.bytes.eq(out, expected)
 }
