@@ -29,10 +29,13 @@ CASES = [
     ('ere', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'], 'rows', 'C', False),
     ('backref', [r's/\(a.*\)\1/z/'], 'rows', 'C', False),
     ('hold', ['h;s/alpha/A/;x;G'], 'rows', 'C', False),
+    ('exchange', ['-n', 'x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;p'], 'rows', 'C', False),
     ('range', ['-n', '/^start/,/^end/p'], 'rows', 'C', False),
     ('translate', ['y/abc/ABC/'], 'rows', 'C', False),
+    ('ascii-y', ['y/abc/ABC/'], 'rows', UTF8, False),
     ('unicode', ['y/éaβ/αBç/'], 'utf8', UTF8, False),
     ('long', ['s/needle/hit/g'], 'long', 'C', False),
+    ('binary', ['s/abc/q/g'], 'binary', 'C', True),
     ('nul', ['-z', 's/abc/q/g'], 'nul', 'C', True),
     ('read', ['-n', 'R extra'], 'rows', 'C', True),
     ('write', ['-n', 'W result'], 'rows', 'C', True),
@@ -46,6 +49,7 @@ def fixtures(folder, count):
     for name, data in [('rows', rows), ('extra', rows), ('tiny', b'alpha\n'),
                        ('utf8', 'alpha café βeta abc βé\n'.encode() * count),
                        ('long', (b'x' * 65536 + b'needle\n') * max(1, count // 1024)),
+                       ('binary', b'\xffabc\0defabc\x80\n' * count),
                        ('nul', rows.replace(b'\n', b'\0'))]:
         (folder / name).write_bytes(data)
 
@@ -202,6 +206,7 @@ def main():
         report = dict(platform=platform.platform(), blood=sp.check_output(['blood', '--version'], text=True).strip(),
                       revision=sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                       baseline=BASE, rows=args.rows, rounds=args.rounds,
+                      dirty=bool(sp.check_output(['git', 'status', '--porcelain'], cwd=ROOT)),
                       binaries={k: digest(v) for k, v in editors.items()}, results={})
         cases = [c for c in CASES if not args.only or c[0] in args.only]
         try:
