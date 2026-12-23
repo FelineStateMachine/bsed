@@ -14,10 +14,15 @@ priv fn debug_char(b: u8, mut out: std.bytes.Bytes) {
     if named != 0 { out.push_byte(named); return }
     out.push_byte('o'); out.push_byte('0' + b / 64); out.push_byte('0' + b / 8 % 8); out.push_byte('0' + b % 8)
 }
-priv fn debug_regex_at(script: Script, index: u64, mut out: std.bytes.Bytes) {
+priv fn debug_regex_at(script: Script, index: u64, style: Listing, mut out: std.bytes.Bytes) {
     if index == 0 { out.push_str("//"); return }
     let source = script.expressions[index - 1].source
     out.push_byte('/')
+    if !(style is .Trace) {
+        show_script_field(source, style, mut out)
+        out.push_byte('/')
+        return
+    }
     let i: u64 = 0
     while i < source.len() {
         let b = source.byte(i)
@@ -26,13 +31,13 @@ priv fn debug_regex_at(script: Script, index: u64, mut out: std.bytes.Bytes) {
     }
     out.push_byte('/')
 }
-priv fn debug_address(script: Script, address: Address, mut out: std.bytes.Bytes) {
+priv fn debug_address(script: Script, address: Address, style: Listing, mut out: std.bytes.Bytes) {
     match address {
         .All => {},
         .Number(n) => out.push_u64(n),
         .Last => out.push_byte('$'),
         .Regex(index) => {
-            debug_regex_at(script, index, mut out)
+            debug_regex_at(script, index, style, mut out)
             if index > 0 {
                 let expr = script.expressions[index - 1]
                 if expr.insensitive { out.push_byte('I') }; if expr.multiline { out.push_byte('M') }
@@ -43,9 +48,11 @@ priv fn debug_address(script: Script, address: Address, mut out: std.bytes.Bytes
         .Multiple(n) => { out.push_byte('~'); out.push_u64(n) },
     }
 }
-priv fn debug_sub(script: Script, sub: Sub, mut out: std.bytes.Bytes) {
-    out.push_byte('s'); debug_regex_at(script, sub.regex, mut out)
-    out.push_bytes(sub.replacement); out.push_byte('/')
+priv fn debug_sub(script: Script, sub: Sub, style: Listing, mut out: std.bytes.Bytes) {
+    out.push_byte('s'); debug_regex_at(script, sub.regex, style, mut out)
+    if style is .Trace { out.push_bytes(sub.replacement) } else { show_field(sub.replacement, mut out) }
+    out.push_byte('/')
+    if sub.reuse_insensitive && !(style is .Trace) { out.push_byte('i') }
     if sub.regex > 0 {
         let expr = script.expressions[sub.regex - 1]
         if expr.insensitive { out.push_byte('i') }; if expr.multiline { out.push_byte('m') }
@@ -55,7 +62,7 @@ priv fn debug_sub(script: Script, sub: Sub, mut out: std.bytes.Bytes) {
     if sub.evaluate { out.push_byte('e') }
     if sub.print_after { out.push_byte('p') }
     if sub.numbered { out.push_u64(sub.occurrence) }
-    if !sub.write.is_empty() { out.push_byte('w'); out.push_str(sub.write) }
+    if !sub.write.is_empty() { out.push_str(if style is .Trace { "w" } else { "w " }); out.push_str(sub.write) }
 }
 priv fn debug_jump_label(script: Script, target: u64, mut out: std.bytes.Bytes) {
     if target < script.steps.len() {
@@ -71,7 +78,7 @@ priv fn debug_text(op: u8, text: [u8], mut out: std.bytes.Bytes) {
 priv fn debug_exit(code: u8, mut out: std.bytes.Bytes) {
     if code != 0 { out.push_byte(' '); out.push_u64(code.to_u64()) }
 }
-priv fn debug_function(script: Script, command: Command, mut out: std.bytes.Bytes) {
+priv fn debug_function(script: Script, command: Command, style: Listing, mut out: std.bytes.Bytes) {
     let simple: u8 = match command {
         .Print => 'p', .Delete => 'd', .FirstPrint => 'P', .FirstDelete => 'D', .Clear => 'z',
         .FileName => 'F', .Hold => 'h', .HoldAppend => 'H', .Get => 'g', .GetAppend => 'G',
@@ -80,22 +87,28 @@ priv fn debug_function(script: Script, command: Command, mut out: std.bytes.Byte
     }
     if simple != 0 { out.push_byte(simple); return }
     match command {
-        .Substitute(sub) => debug_sub(script, sub, mut out),
+        .Substitute(sub) => debug_sub(script, sub, style, mut out),
         .Translate(index) => {
             let translation = script.translations[index]
-            out.push_str("y/"); out.push_str(translation.from); out.push_byte('/'); out.push_str(translation.to); out.push_byte('/')
+            out.push_str("y/")
+            if style is .Trace { out.push_str(translation.from) } else { show_script_field(translation.from, style, mut out) }
+            out.push_byte('/')
+            if style is .Trace { out.push_str(translation.to) } else { show_script_field(translation.to, style, mut out) }
+            out.push_byte('/')
         },
         .Evaluate(cmd) => {
             out.push_byte('e')
             if cmd is .Some(text) { out.push_byte(' '); out.push_bytes(text) }
         },
         .Append(text) => { out.push_str("a\\"); out.push_bytes(text) },
+        .Insert(text) if !(style is .Trace) => { out.push_str("i\\"); out.push_bytes(text) },
+        .Change(text) if !(style is .Trace) => { out.push_str("c\\"); out.push_bytes(text) },
         .Insert(text) => debug_text('i', text, mut out),
         .Change(text) => debug_text('c', text, mut out),
         .Read(path) | .ReadFirst(path) => { out.push_str("r "); out.push_str(path) },
         .ReadLine(path) => { out.push_str("R "); out.push_str(path) },
-        .Write(path) => { out.push_byte('w'); out.push_str(path) },
-        .WriteFirst(path) => { out.push_byte('W'); out.push_str(path) },
+        .Write(path) => { out.push_str(if style is .Trace { "w" } else { "w " }); out.push_str(path) },
+        .WriteFirst(path) => { out.push_str(if style is .Trace { "W" } else { "W " }); out.push_str(path) },
         .Branch(target) => { out.push_byte('b'); debug_jump_label(script, target, mut out) },
         .Test(target) => { out.push_byte('t'); debug_jump_label(script, target, mut out) },
         .TestNot(target) => { out.push_byte('T'); debug_jump_label(script, target, mut out) },
@@ -130,18 +143,21 @@ priv fn debug_closes(script: Script, target: u64, prefix: str, mut out: std.byte
     }
 }
 priv fn debug_command(script: Script, pc: u64, prefix: str, mut out: std.bytes.Bytes) {
-    let step = script.steps[pc]
     out.push_str(prefix)
     let level = debug_depth(script, pc)
     debug_indent(if prefix.is_empty() { level } else { level - 1 }, mut out)
+    format_step(script, script.steps[pc], .Trace, mut out)
+    out.push_byte('\n')
+}
+priv fn format_step(script: Script, step: Step, style: Listing, mut out: std.bytes.Bytes) {
     let addressed = !(step.first is .All)
     if addressed {
-        debug_address(script, step.first, mut out)
-        if !(step.second is .All) { out.push_byte(','); debug_address(script, step.second, mut out) }
+        if step.command is .ReadFirst(_) && !(style is .Trace) { out.push_byte('0') }
+        else { debug_address(script, step.first, style, mut out) }
+        if !(step.second is .All) { out.push_byte(','); debug_address(script, step.second, style, mut out) }
     }
     if step.invert { out.push_byte('!') }; if addressed { out.push_byte(' ') }
-    if step.command is .Label { out.push_byte(':'); out.push_str(step.label) } else { debug_function(script, step.command, mut out) }
-    out.push_byte('\n')
+    if step.command is .Label { out.push_byte(':'); out.push_str(step.label) } else { debug_function(script, step.command, style, mut out) }
 }
 priv fn debug_program(script: Script, mut out: std.bytes.Bytes) {
     out.push_str("SED PROGRAM:\n")

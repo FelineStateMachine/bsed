@@ -100,15 +100,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc,
         let compile_status: u8 = 1
         let .Some(matcher) = compile_cli_regex(script, opts, utf8, mut compile_status) else { return compile_status }
         defer free_regex()
-        if opts.debug {
+        // Inspection shares normal option, sandbox and regex validation. Stop
+        // before prepare_files: even an unreachable w would truncate its file.
+        if opts.inspection is .Check { return 0 }
+        if opts.debug || opts.inspection is .Explain {
             let program = std.bytes.Bytes.new()
-            debug_program(script, mut program)
+            if opts.debug { debug_program(script, mut program) }
+            else { explain_program(script, opts, utf8, mut program) }
             try { std.sys.Stdio.write_out(program)? } catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln("bsed: output: ${kind.message()}")
                     return 2
                 },
             }
+            if opts.inspection is .Explain { return 0 }
         }
         let files: Vec<Destination> = []
         let status: u8 = if opts.lazy || prepare_files(script, utf8, opts.dialect, mut files) { run(script, opts, mut matcher, mut files) } else { 2 }

@@ -7,6 +7,9 @@ priv struct ScriptSource {
     file: str
 }
 
+@derive(Copy)
+priv enum Inspection { Run, Check, Explain }
+
 priv struct Options {
     quiet: bool
     extended: bool
@@ -25,6 +28,7 @@ priv struct Options {
     follow: bool = false
     sandbox: bool = false
     debug: bool = false
+    inspection: Inspection = .Run
     gnu_cli: bool = false
     raw_script: bool = false
     info_status: u8 = 0
@@ -207,6 +211,15 @@ priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_e
         }
         i += 1
         if arg == "--" { break }
+        if arg == "--check" || arg == "--explain" {
+            let check = arg == "--check"
+            if !(opts.inspection is .Run) && (opts.inspection is .Check) != check {
+                std.sys.Stdio.eprintln("bsed: choose either --check or --explain, not both")
+                return .None
+            }
+            opts.inspection = if check { .Check } else { .Explain }
+            continue
+        }
         let long = gnu && arg.starts_with("--")
         if long {
             if arg == "--posix" { opts.dialect = .Posix; if opts.width == std.u64.MAX { opts.width = 70 }; continue }
@@ -287,6 +300,10 @@ priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_e
             has_script = true
             break
         }
+    }
+    if opts.debug && !(opts.inspection is .Run) {
+        std.sys.Stdio.eprintln("bsed: --debug executes the script; use --check or --explain without --debug")
+        return .None
     }
     while i < args.len() {
         opts.files.push(args[i].clone())
@@ -616,5 +633,18 @@ test "GNU --help matches missing-script usage" {
         assert options(["--mode=gnu"]) is .None
         let usage = std.sys.Stdio.Capture.stderr_text()?
         assert usage == help
+    }
+}
+
+test "inspection options are not recognized in script arguments or after --" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        let .Some(a) = options(["-e", "--check", "--", "--explain"]) else { assert false; return }
+        assert a.inspection is .Run && a.script == "--check" && a.files[0] == "--explain"
+        let .Some(b) = options(["--mode=bsd", "--explain", "-n", "p"]) else { assert false; return }
+        assert b.inspection is .Explain && b.quiet
+        let .Some(c) = options(["--mode=gnu", "--check", "--sandbox", "p"]) else { assert false; return }
+        assert c.inspection is .Check && c.sandbox
+        assert options(["--check", "--explain", "p"]) is .None
+        assert options(["--mode=gnu", "--debug", "--check", "p"]) is .None
     }
 }

@@ -13,6 +13,7 @@ test: build
     sh tests/utf8.sh ./bsed
     sh tests/debug.sh ./bsed
     python3 tests/modes.py ./bsed
+    python3 tests/inspection.py ./bsed
     python3 tests/follow.py ./bsed
     python3 tests/gnu.py ./bsed
     python3 tests/writebuf.py ./bsed
