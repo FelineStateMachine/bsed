@@ -94,6 +94,15 @@ vs. `2.39 ms`). A dedicated 60-round launch run
 (`just bench --only startup --rounds 60`) measured medians of **2.23 / 2.23 /
 2.13 / 1.75 ms** (`34ff70a` / `bsed` / GNU 4.10 / macOS).
 
+**Short inputs: median wall time in milliseconds** (`--rows 16 --rounds 60`,
+same binary SHA-256 digests as the throughput series).
+
+| Workload | `34ff70a` | `bsed` | GNU 4.10 | macOS |
+| --- | ---: | ---: | ---: | ---: |
+| `ere` | 2.27 | 2.24 | 2.17 | 1.77 |
+| `ere-alt` | 2.24 | 2.26 | 2.14 | 1.72 |
+| `utf8-ere` | 2.35 | 2.29 | 2.22 | 1.86 |
+
 **Peak RSS and binary size.** In the main series, median
 peak child RSS ranged across **2.75–3.50 MiB** for `bsed`, compared with
 **2.48–2.91 MiB** for `34ff70a`, **1.97–2.94 MiB** for GNU 4.10, and
@@ -313,6 +322,7 @@ blood bench --samples 7 --min-ms 45 --warmup-ms 70
 just bench --local --only sub miss translate     # no GNU build or cache
 just bench --rows 200000 --rounds 8
 just bench --only startup --rounds 60
+just bench --only ere ere-alt utf8-ere --rows 16 --rounds 60
 just bench --local --variants --rows 100000 --rounds 6
 ```
 
