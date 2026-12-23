@@ -319,10 +319,15 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries
             }
         }
     }
-    let caps: [u64; 20] = [0; 20]
-    retries.clear()
     // Limit exponential searches, counting both instructions and bytes.
     let budget = if simple { 65536 + 16 * (line.len() - start) } else { 10000000 + 16 * line.len() }
+    run_bre(bre, line, start, mut pairs, mut retries, bre.anchored, mut budget)
+}
+
+priv fn run_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries: Vec<BreRetry>,
+    only_at_start: bool, mut budget: u64) -> i32 {
+    let caps: [u64; 20] = [0; 20]
+    retries.clear()
     let begin = start
     while begin <= line.len() {
         let found = false
@@ -405,7 +410,7 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries
             if pos > retry.floor { retries.push(retry) }
         }
         if found { return 1 }
-        if bre.anchored { break }
+        if only_at_start { break }
         begin = advance
     }
     0

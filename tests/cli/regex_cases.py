@@ -525,6 +525,11 @@ for mode in ('posix', 'gnu', 'bsd'):
 near = b'a' * 30000 + b':x\n'
 run('linear/promote', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'],
     near + b'abc:12 x:1', near + b'12=abc 1=x')
+run('linear/alt-promote', ['-E', r's/(a|z)a*b/[\1]/g'],
+    b'a' * 30000 + b' zab', b'a' * 30000 + b' [z]')
+run('linear/alt-dense', ['-E', r's/(a|absent)/x/g'], b'a' * 80000, b'x' * 80000)
+run('linear/scalar-dense', ['-E', r's/(a|b)(.)/\2/g'], b'ab' * 80000, b'b' * 80000,
+    locale='C.UTF-8')
 run('linear/dot-miss', ['-E', 's/a.*[0-9]/X/'], near, near)
 # The literal loop must set the last RE even on a miss. Escaped and
 # numbered replacements still use the full expansion and counting rules.

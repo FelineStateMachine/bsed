@@ -1,0 +1,122 @@
+namespace bsed
+
+// Expand a single leading group of literal alternatives, keeping the
+// capture instructions and suffix in each straight-line byte program.
+// No variable-length prefix can compete with the first capture for bytes.
+priv struct Alt {
+    programs: Vec<Bre>
+    initials: Vec<u8>
+    mask: u64 = 0
+}
+
+priv fn compile_alt(src: [u8]) -> Option<Alt> {
+    if src.is_empty() || src.len() > 256 || src[0] != '(' { return .None }
+    let end = src.find_byte(1, src.len(), ')')
+    if end == src.len() || src.find_byte(1, end, '|') == end { return .None }
+    let alt = Alt { programs: [], initials: [] }
+    let branch = std.bytes.Bytes.with_capacity(src.len())
+    let begin: u64 = 1
+    while begin <= end {
+        let stop = src.find_byte(begin, end, '|')
+        if !literal_pattern(src[begin..stop]) || alt.programs.len() == 8 { return .None }
+        branch.clear()
+        branch.push_byte('(')
+        branch.push_bytes(src[begin..stop])
+        branch.push_bytes(src[end..])
+        let .Some(bre) = compile_simple(branch, true) else { return .None }
+        alt.programs.push(move bre)
+        alt.initials.push(src[begin])
+        alt.mask |= 1u64 << (src[begin] & 63).to_u64()
+        begin = stop + 1
+    }
+    .Some(move alt)
+}
+
+// Try every possible branch at the same start before advancing. Searching
+// the entire suffix independently per branch would rescan a long record
+// on every global hit when one alternative never occurs. Share one budget
+// across all attempts; equal ends retain the earlier alternative's groups.
+priv fn exec_alt(alt: Alt, line: [u8], start: u64, mut pairs: [u64], mut retries: Vec<BreRetry>) -> i32 {
+    let budget = 65536 + 16 * (line.len() - start)
+    let candidate: [u64; 20] = [0; 20]
+    for at in start..line.len() {
+        if ((alt.mask >> (line[at] & 63).to_u64()) & 1) == 0 { continue }
+        let found = false
+        for i in 0..alt.programs.len() {
+            if alt.initials[i] != line[at] { continue }
+            let status = run_bre(alt.programs[i], line, at, mut candidate[..pairs.len()], mut retries, true, mut budget)
+            if status < 0 { return status }
+            if status == 1 && (!found || candidate[1] > pairs[1]) {
+                for j in 0..pairs.len() { pairs[j] = candidate[j] }
+                found = true
+                if pairs[1] == line.len() { return 1 }
+            }
+        }
+        if found { return 1 }
+    }
+    0
+}
+
+test "alt fast path compiles fixed literal captures with straight-line suffix" {
+    let .Some(alt) = compile_alt("(alpha|beta):([0-9]+)") else { assert false; return }
+    let pairs: [u64; 6] = [0; 6]
+    let retries: Vec<BreRetry> = []
+    assert exec_alt(alt, "xx beta:123 alpha:42 yy", 0, mut pairs, mut retries) == 1
+    assert pairs[0] == 3 && pairs[1] == 11
+    assert pairs[2] == 3 && pairs[3] == 7 && pairs[4] == 8 && pairs[5] == 11
+    assert exec_alt(alt, "xx gamma:123", 0, mut pairs, mut retries) == 0
+    assert exec_alt(alt, "alpha:42 alpha:7", 0, mut pairs, mut retries) == 1
+    assert pairs[0] == 0 && pairs[1] == 8
+    assert exec_alt(alt, "alpha:42 alpha:7", 8, mut pairs, mut retries) == 1
+    assert pairs[0] == 9 && pairs[1] == 16 && pairs[2] == 9 && pairs[3] == 14
+}
+
+test "alt fast path preserves leftmost-longest and prefix ambiguity" {
+    let .Some(alt) = compile_alt("(a|ab):x") else { assert false; return }
+    let pairs: [u64; 4] = [0; 4]
+    let retries: Vec<BreRetry> = []
+    assert exec_alt(alt, "ab:x a:x", 0, mut pairs, mut retries) == 1
+    assert pairs[0] == 0 && pairs[1] == 4 && pairs[2] == 0 && pairs[3] == 2
+    let .Some(amb) = compile_alt("(a|ab)b") else { assert false; return }
+    assert exec_alt(amb, "abb", 0, mut pairs, mut retries) == 1
+    assert pairs[0] == 0 && pairs[1] == 3 && pairs[2] == 0 && pairs[3] == 2
+    // Equal overall spans retain the earlier alternative, as in the ordered capture pass.
+    let .Some(tie) = compile_alt("(a|aa)(a*)") else { assert false; return }
+    let six: [u64; 6] = [0; 6]
+    assert exec_alt(tie, "aa:x", 0, mut six, mut retries) == 1
+    assert six[0] == 0 && six[1] == 2
+    assert six[2] == 0 && six[3] == 1 && six[4] == 1 && six[5] == 2
+}
+
+test "alt fast path declines unsupported forms for fallback" {
+    assert compile_alt("a|b") is .None
+    assert compile_alt("(a|b)+") is .None
+    assert compile_alt("(a|)") is .None
+    assert compile_alt("(|a)") is .None
+    assert compile_alt("(a|b|c(d))") is .None
+    assert compile_alt("([a]|b)c") is .None
+    assert compile_alt("(é|β)x") is .None
+    assert compile_alt("(a|b)(c|d)") is .None
+    assert compile_alt("(a|b|c|d|e|f|g|h|i)") is .None
+    assert compile_alt("x(a|b)") is .None
+}
+
+test "regex dispatch uses alt fast path and preserves captures in byte mode" {
+    let script = Script { steps: [], expressions: [
+        Expression { source: "(alpha|beta):([0-9]+)" },
+    ] }
+    let .Some(matcher) = compile_regex(script, true, false) else { assert false; return }
+    assert matcher.programs[0] is .Alt(_, _)
+    let out = std.bytes.Bytes.new()
+    let sub = Sub { regex: 1, replacement: std.bytes.of_str("\\2=\\1"), global: true }
+    assert substitute(mut matcher, sub, "alpha : beta:123 alpha:42", mut out) == 1
+    assert std.bytes.eq(out, "alpha : 123=beta 42=alpha")
+    // Reused retry scratch stays allocation-free after warmup.
+    let before = std.perf.heap_allocs()
+    let ok: u64 = 0
+    for _ in 0..64 {
+        ok += substitute(mut matcher, sub, "beta:7 alpha:9", mut out).to_u64()
+    }
+    assert std.u64.black_box(ok) == 64
+    assert std.perf.heap_allocs() == before
+}

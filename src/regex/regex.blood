@@ -20,6 +20,7 @@ priv enum Program {
     Regular(Machine)
     Literal(Vec<u8>)
     Simple(Bre, Lowered)
+    Alt(Alt, Lowered)
     Scalar(u64, Lowered)
     Bytecode(Bre, Option<Machine>)
 }
@@ -266,6 +267,10 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
                 matcher.programs.push(.Simple(move simple, move pattern))
                 continue
             }
+            if extended && !pattern.lazy && compile_alt(source) is .Some(alt) {
+                matcher.programs.push(.Alt(move alt, move pattern))
+                continue
+            }
             if gnu && std.bytes.find_byte(source, 0, source.len(), '{') < source.len() &&
                 compile_bre(source, extended, true) is .Some(counted) {
                 matcher.programs.push(.Simple(move counted, move pattern))
@@ -341,6 +346,12 @@ priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: 
         return 1
     } else if matcher.programs[id] is .Simple(bre, pattern) {
         let status = exec_bre(bre, line, start, mut pairs, mut matcher.retries, true)
+        if status != -2 { return status }
+        let .Some(re) = promote(mut matcher.engines, pattern, false) else { return -2 }
+        matcher.programs[id] = .Regular(re)
+        re
+    } else if matcher.programs[id] is .Alt(alt, pattern) {
+        let status = exec_alt(alt, line, start, mut pairs, mut matcher.retries)
         if status != -2 { return status }
         let .Some(re) = promote(mut matcher.engines, pattern, false) else { return -2 }
         matcher.programs[id] = .Regular(re)
