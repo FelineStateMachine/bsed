@@ -25,6 +25,7 @@ priv struct BreOp {
     atom: BreAtom
     low: u64 = 1
     high: u64 = 1
+    retry: bool = true
 }
 
 priv fn bre_class(src: [u8], mut at: u64, mut bre: Bre) -> Option<BreAtom> {
@@ -277,6 +278,19 @@ priv fn compile_simple(src: [u8], extended: bool) -> Option<Bre> {
         }
         i += 1
     }
+    // A greedy run cannot give a byte back to a mandatory successor
+    // which rejects every byte in the run. Save ops consume no input.
+    let next = bre.code.len()
+    while i > 0 {
+        i -= 1
+        let op = bre.code[i]
+        if op.atom is .Save(_) || op.high == 0 { continue }
+        if op.high != op.low && (next == bre.code.len() || (bre.code[next].low > 0 &&
+            !simple_overlap(op.atom, bre.code[next].atom, bre.classes))) {
+            bre.code[i].retry = false
+        }
+        next = i
+    }
     .Some(move bre)
 }
 
@@ -312,6 +326,7 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries
     let begin = start
     while begin <= line.len() {
         let found = false
+        let advance = begin + 1
         let pc: u64 = 0
         let pos = begin
         loop {
@@ -365,7 +380,13 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries
                 }
                 if n < op.low { pc -= 1; break }
                 if n > op.low {
-                    retries.push(BreRetry { pc, pos, floor: pos - (n - op.low) * stride, stride })
+                    if op.retry {
+                        retries.push(BreRetry { pc, pos, floor: pos - (n - op.low) * stride, stride })
+                    } else if pos - n == begin && op.high == std.u64.MAX {
+                        // All later starts within this leading run stop at
+                        // the same byte (or fall short of the minimum).
+                        advance = pos
+                    }
                 }
             }
             // Greedy depth-first traversal wins ties. Keep searching for a
@@ -385,7 +406,7 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries
         }
         if found { return 1 }
         if bre.anchored { break }
-        begin += 1
+        begin = advance
     }
     0
 }
@@ -579,4 +600,25 @@ test "simple patterns reject unsafe or unsupported forms" {
     assert compile_simple(r#".*a.*"#, true) is .None
     assert compile_simple(r#"^\(a\)*$"#, false) is .None
     assert compile_simple(r#"^(a)+$"#, true) is .None
+}
+
+test "disjoint repetitions skip failed runs but preserve shorter viable matches" {
+    let pairs: [u64; 6] = [0; 6]
+    let retries: Vec<BreRetry> = []
+    let .Some(field) = compile_simple("([a-z]+):([0-9]+)", true) else { assert false; return }
+    let line: [u8; 8192] = ['a'; 8192]
+    line[8185] = ':'
+    line[8188] = ':'
+    line[8189] = '8'
+    // The failed prefix must not exhaust the VM's budget or allocate retries.
+    let before = std.perf.heap_allocs()
+    assert exec_bre(field, line, 0, mut pairs, mut retries, true) == 1
+    assert std.perf.heap_allocs() == before
+    assert pairs[0] == 8186 && pairs[1] == 8190 && pairs[4] == 8189 && pairs[5] == 8190
+    let .Some(overlap) = compile_simple("(a+)ab", true) else { assert false; return }
+    assert exec_bre(overlap, "aaab", 0, mut pairs[..4], mut retries, true) == 1
+    assert pairs[0] == 0 && pairs[3] == 2
+    let .Some(bound) = compile_simple("a{1,2}b", true) else { assert false; return }
+    assert exec_bre(bound, "aaab", 0, mut pairs[..2], mut retries, true) == 1
+    assert pairs[0] == 1 && pairs[1] == 4
 }
