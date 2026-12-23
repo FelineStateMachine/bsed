@@ -1,0 +1,170 @@
+namespace bsed
+
+// Flat ERE groups whose alternatives all consume the same number of UTF-8
+// scalars have unambiguous capture boundaries. No backtracking is needed:
+// any successful branch puts the next term at exactly the same byte offset.
+@derive(Copy)
+priv struct ScalarTerm {
+    slot: u64 // capture pair, or zero for an ungrouped atom
+    begin: u64
+    end: u64
+    width: u64
+}
+
+priv struct ScalarPattern {
+    terms: Vec<ScalarTerm>
+    atoms: Vec<u32> // each term's branches are packed at stride `width`
+    captures: u64 = 0
+    first: [bool; 256] = [false; 256]
+    any_first: bool = false
+}
+
+priv fn compile_scalar(src: [u8]) -> Option<ScalarPattern> {
+    if src.is_empty() || src.len() > 256 { return .None }
+    for b in src {
+        match b {
+            0 | '^' | '$' | '[' | ']' | '{' | '}' | '*' | '+' | '?' | '\\' => return .None,
+            _ => {},
+        }
+    }
+    let re = ScalarPattern { terms: Vec.with_capacity<ScalarTerm>(src.len()), atoms: Vec.with_capacity<u32>(src.len()) }
+    let at: u64 = 0
+    while at < src.len() {
+        let group = src[at] == '('
+        if group {
+            at += 1
+            re.captures += 1
+            if re.captures > 9 { return .None }
+        }
+        let begin = re.atoms.len()
+        let width: u64 = 0
+        loop {
+            let branch = re.atoms.len()
+            while at < src.len() && src[at] != ')' && src[at] != '|' {
+                let b = src[at]
+                if b == '(' { return .None }
+                if begin == 0 && re.atoms.len() == branch {
+                    if b == '.' { re.any_first = true } else { re.first[b.to_u64()] = true }
+                }
+                let d = std.bytes.decode_utf8_at(src, at) ?? return .None
+                // NUL is not a valid pattern byte, so zero denotes dot.
+                re.atoms.push(if b == '.' { 0 } else { d.c })
+                at += d.len
+                if !group { break }
+            }
+            let n = re.atoms.len() - branch
+            if n == 0 || (width != 0 && width != n) { return .None }
+            width = n
+            if !group { break }
+            if at == src.len() { return .None }
+            at += 1
+            if src[at - 1] == ')' { break }
+        }
+        let slot = if group { 2 * re.captures } else { 0 }
+        re.terms.push(ScalarTerm { slot, begin, end: re.atoms.len(), width })
+    }
+    .Some(move re)
+}
+
+priv fn scalar_end(re: ScalarPattern, term: ScalarTerm, line: [u8], start: u64) -> Option<u64> {
+    let branch = term.begin
+    while branch < term.end {
+        let cursor = start
+        let i = branch
+        while i < branch + term.width {
+            if cursor == line.len() { return .None }
+            let d = std.bytes.decode_utf8_at(line, cursor) ?? return .None
+            if re.atoms[i] != 0 && re.atoms[i] != d.c { break }
+            cursor += d.len
+            i += 1
+        }
+        if i == branch + term.width { return .Some(cursor) }
+        branch += term.width
+    }
+    .None
+}
+
+// The caller validates the record once, not once per global match.
+priv fn exec_scalar(re: ScalarPattern, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
+    let at = start
+    while at < line.len() {
+        let b = line[at]
+        if (b & 0xc0) != 0x80 && (re.any_first || re.first[b.to_u64()]) {
+            let cursor = at
+            let hit = for term in re.terms {
+                let .Some(end) = scalar_end(re, term, line, cursor) else { break false }
+                if term.slot != 0 && term.slot < pairs.len() {
+                    pairs[term.slot] = cursor
+                    pairs[term.slot + 1] = end
+                }
+                cursor = end
+            } else { true }
+            if hit { pairs[0] = at; pairs[1] = cursor; return 1 }
+        }
+        at += 1
+    }
+    0
+}
+
+test "scalar UTF-8 captures match fixed-width alternatives and dot" {
+    let script = Script { steps: [], expressions: [Expression { source: "(é|β)(.)" }] }
+    let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
+    assert matcher.programs[0] is .Scalar(_, _)
+    let out = std.bytes.Bytes.new()
+    let sub = Sub { regex: 1, replacement: std.bytes.of_str("\\2\\1"), global: true }
+    assert substitute(mut matcher, sub, "éa βb", mut out) == 1
+    assert std.bytes.eq(out, "aé bβ")
+    assert substitute(mut matcher, sub, "αéβ", mut out) == 1
+    assert std.bytes.eq(out, "αβé")
+    assert substitute(mut matcher, sub, "none", mut out) == 0
+}
+
+test "scalar UTF-8 fixed-width groups and dot preserve spans" {
+    let script = Script { steps: [], expressions: [Expression { source: "(ab|cd)(.)(.)" }] }
+    let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
+    assert matcher.programs[0] is .Scalar(_, _)
+    let out = std.bytes.Bytes.new()
+    let sub = Sub { regex: 1, replacement: std.bytes.of_str("\\3\\2\\1"), global: true }
+    assert substitute(mut matcher, sub, "xab!écd?β", mut out) == 1
+    assert std.bytes.eq(out, "xé!abβ?cd")
+    let dots = Script { steps: [], expressions: [Expression { source: "(.)" }] }
+    let .Some(dot) = compile_regex(dots, true, true) else { assert false; return }
+    let one = Sub { regex: 1, replacement: std.bytes.of_str("[&]"), global: true }
+    assert substitute(mut dot, one, "a\x00é", mut out) == 1
+    assert std.bytes.eq(out, "[a][\x00][é]")
+}
+
+test "scalar UTF-8 fast path declines unsupported syntax and invalid bytes fall back" {
+    let unsupported = Script { steps: [], expressions: [Expression { source: "(é|β)(.)+" }] }
+    let .Some(regular) = compile_regex(unsupported, true, true) else { assert false; return }
+    assert regular.programs[0] is .Regular(_)
+    let script = Script { steps: [], expressions: [Expression { source: "(é|β)(.)" }] }
+    let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
+    let out = std.bytes.Bytes.new()
+    let sub = Sub { regex: 1, replacement: std.bytes.of_str("X"), global: true }
+    let bad = std.bytes.Bytes.with_capacity(8)
+    bad.push_byte(255)
+    bad.push_str("éa")
+    bad.push_byte(128)
+    assert substitute(mut matcher, sub, bad, mut out) == 1
+    let expected = std.bytes.Bytes.with_capacity(8)
+    expected.push_byte(255)
+    expected.push_str("X")
+    expected.push_byte(128)
+    assert std.bytes.eq(out, expected)
+}
+
+test "scalar UTF-8 search stays allocation-free after warmup" {
+    let script = Script { steps: [], expressions: [Expression { source: "(é|β)(.)" }] }
+    let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
+    let out = std.bytes.Bytes.with_capacity(128)
+    let sub = Sub { regex: 1, replacement: std.bytes.of_str("\\2\\1"), global: true }
+    assert substitute(mut matcher, sub, "alpha café βeta abc βé", mut out) == 1
+    let before = std.perf.heap_allocs()
+    let ok: u64 = 0
+    for _ in 0..64 {
+        ok += substitute(mut matcher, sub, "alpha café βeta abc βé", mut out).to_u64()
+    }
+    assert std.u64.black_box(ok) == 64
+    assert std.perf.heap_allocs() == before
+}

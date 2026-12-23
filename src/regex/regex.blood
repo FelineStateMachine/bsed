@@ -20,6 +20,7 @@ priv enum Program {
     Regular(Machine)
     Literal(Vec<u8>)
     Simple(Bre, Lowered)
+    Scalar(u64, Lowered)
     Bytecode(Bre, Option<Machine>)
 }
 
@@ -49,6 +50,7 @@ priv struct Matcher {
     retries: Vec<BreRetry> = []
     engines: Engines = Engines {}
     folded: Vec<Machine> = []
+    scalars: Vec<ScalarPattern> = []
     groups: Vec<u64> = []
 }
 
@@ -270,6 +272,13 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
                 continue
             }
         }
+        if fast && extended && unicode && !pattern.backrefs && pattern.groups > 0 &&
+            compile_scalar(source) is .Some(scalar) && scalar.captures == pattern.groups {
+            let id = matcher.scalars.len()
+            matcher.scalars.push(move scalar)
+            matcher.programs.push(.Scalar(id, move pattern))
+            continue
+        }
         try {
             if allow_fold {
                 let folded = compile_machine(pattern, unicode, true, lines, mut matcher.engines)?
@@ -310,6 +319,12 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
     .Some(move matcher)
 }
 
+// Promote once and retry at the same offset if the byte VM runs out of
+// work budget or a scalar program encounters a malformed UTF-8 record.
+priv fn promote(mut engines: Engines, pattern: Lowered, utf8: bool) -> Option<Machine> {
+    .Some(compile_machine(pattern, utf8, false, false, mut engines) ?? return .None)
+}
+
 priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
     if index != 0 { matcher.last = index }
     if matcher.last == 0 || matcher.last > matcher.programs.len() { return -1 }
@@ -327,12 +342,15 @@ priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: 
     } else if matcher.programs[id] is .Simple(bre, pattern) {
         let status = exec_bre(bre, line, start, mut pairs, mut matcher.retries, true)
         if status != -2 { return status }
-        // A long near-miss can force repeated suffix scans. Promote once to
-        // the linear engine rather than report a backreference budget error
-        // for an ordinary regular expression. Retry at the original offset.
-        let re = try { compile_machine(pattern, false, false, false, mut matcher.engines)? } catch {
-            regex.Refused { .. } => return -2,
+        let .Some(re) = promote(mut matcher.engines, pattern, false) else { return -2 }
+        matcher.programs[id] = .Regular(re)
+        re
+    } else if matcher.programs[id] is .Scalar(sid, pattern) {
+        // Nonzero starts continue a global substitution on the same record.
+        if start != 0 || std.bytes.is_valid_utf8(line) {
+            return exec_scalar(matcher.scalars[sid], line, start, mut pairs)
         }
+        let .Some(re) = promote(mut matcher.engines, pattern, true) else { return -2 }
         matcher.programs[id] = .Regular(re)
         re
     } else if matcher.programs[id] is .Bytecode(bre, fallback) {
