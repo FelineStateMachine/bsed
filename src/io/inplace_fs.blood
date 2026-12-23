@@ -42,6 +42,13 @@ priv fn inplace_errno(code: i32) -> std.os.Errno {
 }
 
 priv fn same_stat(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    // ReFS file numbers can be 128 bits. Missing identities must never
+    // compare equal via the zero returned by the POSIX stat_ino projection.
+    if std.os.windows() {
+        let .Some(left) = std.sys.stat_meta(a).file_id() else { return false }
+        let .Some(right) = std.sys.stat_meta(b).file_id() else { return false }
+        return left.dev == right.dev && left.low == right.low && left.high == right.high
+    }
     std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
 }
 
@@ -64,11 +71,11 @@ priv fn reset_inplace(mut txn: InPlaceTxn) needs { std.os.Libc } {
     if txn.source.dir >= 0 { close_raw_quiet(txn.source.dir); txn.source.dir = -1 }
 }
 
-priv fn last_slash(bytes: [u8]) -> Option<u64> {
+priv fn last_slash(bytes: [u8], windows: bool) -> Option<u64> {
     let i = bytes.len()
     while i > 0 {
         i -= 1
-        if bytes[i] == '/' { return .Some(i) }
+        if bytes[i] == '/' || (windows && bytes[i] == '\\') { return .Some(i) }
     }
     .None
 }
@@ -80,8 +87,14 @@ priv fn pin_dir(mut entry: InPlacePin, bytes: [u8]) needs { std.os.Libc } fails 
         bytes[bytes.len() - 1] == '/' {
         fail inplace_errno(std.os.EINVAL)
     }
-    let slash = last_slash(bytes)
+    let slash = last_slash(bytes, std.os.windows())
     let start = if slash is .Some(i) { i + 1 } else { 0 }
+    if std.os.windows() {
+        // Reject drive-relative names and alternate data streams instead of
+        // letting a leaf override the directory pin.
+        if std.path.parse_win_prefix(bytes).kind is .DriveRel { fail inplace_errno(std.os.EINVAL) }
+        std.os.validate_single_leaf_bytes_in(true, bytes[start..bytes.len()])?
+    }
     entry.dir = -1
     entry.name.clear()
     entry.name.push_bytes(bytes[start..bytes.len()])
@@ -168,7 +181,23 @@ priv fn random_name(mut out: std.bytes.Bytes) needs { std.sys.Random } fails { s
     out.push_hex(nonce, 16, .Lower)
 }
 
-priv fn readlink_bytes(path: [u8], mut buf: [u8]) -> i64 needs { InPlace } fails { std.os.Errno } {
+priv fn readlink_bytes(path: [u8], mut buf: [u8]) -> i64 needs { InPlace, std.sys.Fs } fails { std.os.Errno } {
+    if std.os.windows() {
+        let name = try { std.bytes.to_str(path)? } catch {
+            std.Malformed { .. } => fail inplace_errno(std.os.EINVAL),
+        }
+        let dest = try { std.sys.Fs.read_link(name)? } catch {
+            std.sys.IoError { kind, .. } => fail inplace_errno(match kind {
+                .Invalid => std.os.EINVAL,
+                .NotFound => std.os.ENOENT,
+                .Other { code } => code,
+                _ => std.os.EACCES,
+            }),
+        }
+        if dest.len() > buf.len() { fail inplace_errno(std.os.ENAMETOOLONG) }
+        let _ = std.slice.copy_bytes(mut buf, std.bytes.of_str(dest).view_of())
+        return dest.len().to_i64()
+    }
     provide { std.mem.Arena } {
         let c = try {
             std.ffi.CStr.from_bytes(path)?
@@ -179,7 +208,29 @@ priv fn readlink_bytes(path: [u8], mut buf: [u8]) -> i64 needs { InPlace } fails
     }
 }
 
-priv fn inplace_resolve(bytes: [u8], mut out: [u8]) -> i32 needs { InPlace } fails { std.os.Errno } {
+// Rooted Windows targets without a drive are relative to the link's
+// volume, not necessarily the current drive. Refuse ambiguous targets.
+priv fn link_is_absolute(target: [u8], windows: bool) -> bool fails { std.os.Errno } {
+    if !windows { return target.len() > 0 && target[0] == '/' }
+    match std.path.parse_win_prefix(target).kind {
+        .Relative => false,
+        .DriveAbs | .Unc | .VerbatimDrive | .VerbatimUnc => true,
+        _ => fail inplace_errno(std.os.EINVAL),
+    }
+}
+
+test "in-place paths distinguish Windows drives and Unix backslashes" {
+    assert last_slash(b"dir\\file", true) is .Some(3)
+    assert last_slash(b"dir\\file", false) is .None
+    assert link_is_absolute(b"D:\\file", true)?
+    assert !link_is_absolute(b"D:\\file", false)?
+    assert link_is_absolute(b"\\\\server\\share\\file", true)?
+    assert !link_is_absolute(b"..\\file", true)?
+    assert (try link_is_absolute(b"D:file", true)) is .Err(_)
+    assert (try link_is_absolute(b"\\file", true)) is .Err(_)
+}
+
+priv fn inplace_resolve(bytes: [u8], mut out: [u8]) -> i32 needs { InPlace, std.sys.Fs } fails { std.os.Errno } {
     let limit = inplace_path_max()
     if bytes.len() >= limit { fail inplace_errno(std.os.ENAMETOOLONG) }
     if bytes.len() == 0 || std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() {
@@ -206,9 +257,9 @@ priv fn inplace_resolve(bytes: [u8], mut out: [u8]) -> i32 needs { InPlace } fai
         let count = n.to_u64()
         if count > limit { fail inplace_errno(std.os.ENAMETOOLONG) }
         let target_bytes = target.view_of()
-        let absolute = count > 0 && target_bytes[0] == '/'
+        let absolute = link_is_absolute(target_bytes[..count], std.os.windows())?
         let path_bytes = path.view_of()
-        let slash = last_slash(path_bytes)
+        let slash = last_slash(path_bytes, std.os.windows())
         let dirlen = if !absolute && slash is .Some(i) { i + 1 } else { 0 }
         if dirlen + count >= limit { fail inplace_errno(std.os.ENAMETOOLONG) }
         path.resize(dirlen, 0)
@@ -230,10 +281,17 @@ priv fn prepare_inplace(txn: InPlaceTxn) needs { InPlace, std.os.Libc } fails { 
     let uid = std.sys.stat_uid(txn.original)
     let gid = std.sys.stat_gid(txn.original)
     if uid != std.sys.stat_uid(txn.created) || gid != std.sys.stat_gid(txn.created) {
+        if std.os.windows() { fail inplace_errno(std.os.EPERM) }
         let _ = InPlace.fchown(txn.output, uid, gid)?
     }
     std.os.fchmod(txn.output, (std.sys.stat_mode(txn.original) & 0o777u16).to_u32())?
-    let _ = std.os.Libc.fsync(txn.output)?
+    if std.os.windows() {
+        let fd = std.os.from_raw(txn.output)
+        defer { let _ = std.os.into_raw(move fd) }
+        std.os.sync(fd)?
+    } else {
+        let _ = std.os.Libc.fsync(txn.output)?
+    }
 }
 
 priv fn make_backup(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc } fails { std.os.Errno } {

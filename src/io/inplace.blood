@@ -9,7 +9,7 @@ priv extern service InPlace {
 
 // Return the final symlink target as internal path text, preserving raw
 // single-byte names. Do not reinterpret malformed UTF-8 as another filename.
-priv fn resolve_path(path: str, utf8: bool) -> Option<str> needs { std.sys.Stdio, std.os.Libc, InPlace } {
+priv fn resolve_path(path: str, utf8: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace } {
     let raw = os_path(path, utf8)
     let out = std.bytes.Bytes.zeroed(4096)
     let n = try { inplace_resolve(raw.view_of(), mut out.slice_mut(0, 4096))? } catch {

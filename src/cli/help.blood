@@ -63,7 +63,11 @@ priv fn help_text(dialect: Dialect) -> str {
     if dialect is .Gnu {
         text.push("  bsed --mode=gnu -n '0,/^end$/p' file\n")
         text.push("  bsed --mode=gnu -i.bak 's/old/new/g' file\n\n")
-        text.push("Safety: e and s///e can run shell commands from input. Use trusted scripts and input.\n")
+        if std.os.windows() {
+            text.push("Safety: GNU shell evaluation (e and s///e) is unavailable on Windows.\n")
+        } else {
+            text.push("Safety: e and s///e can run shell commands from input. Use trusted scripts and input.\n")
+        }
         text.push("Use --sandbox to block shell and script file commands.\n")
     } else if dialect is .Bsd {
         text.push("  bsed --mode=bsd -n '1,+2p' file\n")

@@ -45,19 +45,36 @@ priv fn shell_output(command: [u8], capture: bool, mut result: std.bytes.Bytes, 
     }
 }
 
+// There is no POSIX shell on native Windows. Never reinterpret a sed
+// program's shell commands with cmd.exe or resolve /bin/sh on a local drive.
+priv fn forbidden_command(command: Command, sandbox: bool, windows: bool) -> bool {
+    match command {
+        .Evaluate(_) => sandbox || windows,
+        .Read(_) | .ReadFirst(_) | .ReadLine(_) | .Write(_) | .WriteFirst(_) => sandbox,
+        .Substitute(sub) => ((sandbox || windows) && sub.evaluate) || (sandbox && !sub.write.is_empty()),
+        _ => false,
+    }
+}
+
 // Check the complete script before opening any w destination or input file.
 priv fn sandbox_allows(script: Script, opts: Options) -> bool needs { std.sys.Stdio } {
-    if !opts.sandbox { return true }
+    if !opts.sandbox && !std.os.windows() { return true }
     for step in script.steps {
-        let forbidden = match step.command {
-            .Evaluate(_) | .Read(_) | .ReadFirst(_) | .ReadLine(_) | .Write(_) | .WriteFirst(_) => true,
-            .Substitute(sub) => sub.evaluate || !sub.write.is_empty(),
-            _ => false,
-        }
-        if forbidden {
-            std.sys.Stdio.eprintln("${script_location(opts, step.at)}e/r/w commands disabled in sandbox mode")
+        if forbidden_command(step.command, opts.sandbox, std.os.windows()) {
+            let reason = if opts.sandbox { "e/r/w commands disabled in sandbox mode" }
+                else { "shell execution is not available on Windows" }
+            std.sys.Stdio.eprintln("${script_location(opts, step.at)}$reason")
             return false
         }
     }
     true
+}
+
+test "Windows rejects evaluation without imposing GNU sandbox on ordinary writes" {
+    assert forbidden_command(.Evaluate(.None), false, true)
+    assert forbidden_command(.Substitute(Sub { regex: 0, replacement: [], evaluate: true }), false, true)
+    assert !forbidden_command(.Evaluate(.None), false, false)
+    let write = Command.Substitute(Sub { regex: 0, replacement: [], write: "file" })
+    assert !forbidden_command(write, false, true)
+    assert forbidden_command(write, true, true)
 }
