@@ -75,4 +75,27 @@ with tempfile.TemporaryDirectory(prefix='bsed gnu ') as directory:
     assert Path('original').read_bytes() == b'touch unwanted\0extra\n'
     assert not Path('original.bak').exists() and not Path('unwanted').exists()
     assert not list(Path('.').glob('.bsed-*'))
+    # GNU R/W: shared per-file cursors, raw terminators, and first-line writes
+    # including pending newlines and /dev/stdout ordering.
+    Path('rsrc').write_bytes(b'one\ntwo\nthree\nfour\n')
+    check(['-n', '-e', 'R rsrc', '-e', 'R rsrc'], b'a\nb\n', b'one\ntwo\nthree\nfour\n')
+    check(['-n', '-e', 'R rsrc'], b'x\n', b'one\n')
+    Path('runterminated').write_bytes(b'one\ntwo')
+    check(['-n', '-e', 'R runterminated'], b'a\nb\nc\n', b'one\ntwo')
+    Path('rzero').write_bytes(b'one\0two\0')
+    check(['-z', '-n', '-e', 'R rzero'], b'a\0b\0', b'one\0two\0')
+    check(['-e', 'R missing'], b'a\n', b'a\n')
+    Path('ra').write_bytes(b'1\n2\n')
+    Path('rb').write_bytes(b'3\n4\n')
+    check(['-n', '-e', 'R ra', '-e', 'R rb'], b'x\ny\n', b'1\n3\n2\n4\n')
+    check(['-s', '-n', '-e', 'R rsrc'], b'z\n', b'one\n')
+    check(['-n', '-e', 'W wout', '-e', 'N', '-e', 'W wout'], b'a\nb\nc\nd\n', b'')
+    assert Path('wout').read_bytes() == b'a\na\nc\nc\n'
+    check(['-n', '-e', 'W wunterminated'], b'a', b'')
+    assert Path('wunterminated').read_bytes() == b'a'
+    check(['-n', '-e', 'N', '-e', 'W wsplit'], b'a\nb', b'')
+    assert Path('wsplit').read_bytes() == b'a\n'
+    check(['-n', '-e', 'N', '-e', 'W /dev/stdout', '-e', 'P'], b'a\nb\nc', b'a\na\n')
+    check(['-e', 'N', '-e', 'W /dev/stdout'], b'a\nb', b'a\na\nb')
+    check(['-z', '-n', '-e', 'W /dev/stdout', '-e', 'p'], b'ab\0cd\0', b'ab\0ab\0cd\0cd\0')
 print(f'passed {count} GNU compatibility and sandbox cases')

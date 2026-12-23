@@ -73,8 +73,10 @@ priv fn copy_file(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdio 
 // R shares one cursor per filename. Keep only the unread input block
 // and the next record; -s starts fresh for each main input operand.
 priv struct Reader {
-    path: str
+    // One persistent operand per cursor, shared by all R commands for it.
+    operand: Vec<str>
     stream: Input
+    scratch: std.bytes.Bytes
 }
 
 priv fn close_readers(mut out: Output) needs { std.sys.Fs, std.sys.Stdio } {
@@ -82,9 +84,13 @@ priv fn close_readers(mut out: Output) needs { std.sys.Fs, std.sys.Stdio } {
     out.readers.clear()
 }
 
+priv fn read_next(mut reader: Reader) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } {
+    read_line(mut reader.stream, reader.operand, mut reader.scratch)
+}
+
 priv fn copy_record(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } {
     let index = for i in 0..out.readers.len() {
-        if out.readers[i].path == path { break i }
+        if out.readers[i].operand[0] == path { break i }
     } else { out.readers.len() }
     if index == out.readers.len() {
         let fd = try { std.sys.Fs.open_os(os_path(path, out.utf8), .Read)? } catch {
@@ -95,12 +101,11 @@ priv fn copy_record(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdi
         stream.delimiter = out.delimiter
         stream.utf8 = out.utf8
         stream.next = 1
-        out.readers.push(Reader { path: path.clone(), stream })
+        out.readers.push(Reader { operand: [path.clone()], stream, scratch: std.bytes.Bytes.new() })
     }
-    let data = std.bytes.Bytes.new()
-    if read_line(mut out.readers[index].stream, [path.clone()], mut data) {
+    if read_next(mut out.readers[index]) {
         separate(mut out)
-        out.data.push_bytes(data)
+        out.data.push_bytes(out.readers[index].scratch)
         if out.readers[index].stream.terminated { out.data.push_byte(out.delimiter) }
     }
 }
@@ -165,16 +170,16 @@ priv fn prepare_files(script: Script, utf8: bool, dialect: Dialect, mut files: V
     true
 }
 
-priv fn write_pattern(path: str, pattern: Space, out: Output, mut files: Vec<Destination>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_pattern(path: str, data: [u8], terminated: bool, out: Output, mut files: Vec<Destination>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let ending: [u8; 1] = [out.delimiter]
     for dest in mut files {
         if dest.path != path { continue }
         let fd = std.os.from_raw(dest.raw)
         defer { let _ = std.os.into_raw(move fd) }
         if dest.pending_lf { std.sys.Fs.write_all(fd, ending)? }
-        std.sys.Fs.write_all(fd, pattern.data)?
-        if pattern.terminated { std.sys.Fs.write_all(fd, ending)? }
-        dest.pending_lf = !pattern.terminated && !(out.dialect is .Bsd)
+        std.sys.Fs.write_all(fd, data)?
+        if terminated { std.sys.Fs.write_all(fd, ending)? }
+        dest.pending_lf = !terminated && !(out.dialect is .Bsd)
         return
     }
 }
@@ -195,25 +200,25 @@ priv fn close_destinations(files: Vec<Destination>) -> bool needs { std.sys.Fs, 
 @derive(Copy)
 priv struct DestinationError {}
 
-priv fn write_selected(path: str, pattern: Space, mut out: Output, lazy: bool, mut files: Vec<Destination>)
+priv fn write_selected(path: str, data: [u8], terminated: bool, mut out: Output, lazy: bool, mut files: Vec<Destination>)
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, DestinationError } {
     if out.dialect is .Gnu && path == "/dev/stdout" {
         // GNU tracks a separate pending separator on each w stream, even
         // when two streams ultimately target the same file descriptor.
         flush_output(mut out)?
         if out.stdout_pending { std.sys.Stdio.write_out([out.delimiter])? }
-        std.sys.Stdio.write_out(pattern.data)?
-        if pattern.terminated { std.sys.Stdio.write_out([out.delimiter])? }
-        out.stdout_pending = !pattern.terminated
+        std.sys.Stdio.write_out(data)?
+        if terminated { std.sys.Stdio.write_out([out.delimiter])? }
+        out.stdout_pending = !terminated
         return
     }
     if out.dialect is .Gnu && path == "/dev/stderr" {
         if out.stderr_pending { std.sys.Stdio.write_err_bytes([out.delimiter])? }
-        out.stderr_pending = !pattern.terminated
-        std.sys.Stdio.write_err_bytes(pattern.data)?
-        if pattern.terminated { std.sys.Stdio.write_err_bytes([out.delimiter])? }
+        out.stderr_pending = !terminated
+        std.sys.Stdio.write_err_bytes(data)?
+        if terminated { std.sys.Stdio.write_err_bytes([out.delimiter])? }
         return
     }
     if lazy && !open_destination(path, out.utf8, out.dialect, mut files) { fail DestinationError {} }
-    write_pattern(path, pattern, out, mut files)?
+    write_pattern(path, data, terminated, out, mut files)?
 }

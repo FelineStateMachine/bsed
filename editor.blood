@@ -169,11 +169,9 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 .WriteFirst(path) => {
                     let bytes = pattern.data.view_of()
                     let end = std.bytes.find_byte(bytes, 0, bytes.len(), input.delimiter)
-                    let first = Space { data: std.bytes.Bytes.new(), terminated: end < bytes.len() || pattern.terminated }
-                    first.data.push_bytes(bytes[..end])
-                    write_selected(path, first, mut out, opts.lazy, mut files)?
+                    write_selected(path, bytes[..end], end < bytes.len() || pattern.terminated, mut out, opts.lazy, mut files)?
                 },
-                .Write(path) => write_selected(path, pattern, mut out, opts.lazy, mut files)?,
+                .Write(path) => write_selected(path, pattern.data, pattern.terminated, mut out, opts.lazy, mut files)?,
                 .Translate(from, to) => {
                     if opts.raw_script {
                         scratch.clear()
@@ -196,7 +194,7 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                             std.mem.swap(mut pattern.data, mut scratch)
                         }
                         if sub.print_after { emit(mut out, pattern.data, pattern.terminated) }
-                        if !sub.write.is_empty() { write_selected(sub.write, pattern, mut out, opts.lazy, mut files)? }
+                        if !sub.write.is_empty() { write_selected(sub.write, pattern.data, pattern.terminated, mut out, opts.lazy, mut files)? }
                     }
                     if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? }
                 },
