@@ -188,8 +188,7 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 },
                 .Write(path) => write_selected(path, pattern.data, pattern.terminated, mut out, opts.lazy, mut files)?,
                 .Translate(index) => {
-                    apply_translation(script.translations[index], pattern.data, mut scratch)
-                    std.mem.swap(mut pattern.data, mut scratch)
+                    apply_translation(script.translations[index], mut pattern.data, mut scratch)
                     if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? }
                 },
                 .Substitute(sub) => {
