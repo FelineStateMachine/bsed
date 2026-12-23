@@ -154,7 +154,19 @@ priv struct BreRetry {
 }
 
 priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
-    if bre.anchored && start != 0 { return 0 }
+    if start > line.len() || (bre.anchored && start != 0) { return 0 }
+    // No branches: mandatory literals must occur in order. Scan disjoint
+    // spans, stopping at the last required byte (important for global s).
+    let cursor = start
+    for op in bre.code {
+        if op.low > 0 && op.atom is .Byte(b) {
+            for _ in 0..op.low {
+                cursor = line.find_byte(cursor, line.len(), b)
+                if cursor == line.len() { return 0 }
+                cursor += 1
+            }
+        }
+    }
     let caps: [u64; 20] = [0; 20]
     let retries: Vec<BreRetry> = []
     // Limit exponential searches, counting both instructions and bytes.
@@ -166,7 +178,7 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
         let pos = begin
         loop {
             while pc < bre.code.len() {
-                if budget == 0 { return -1 }
+                if budget == 0 { return -2 }
                 budget -= 1
                 let op = bre.code[pc]
                 pc += 1
@@ -178,11 +190,21 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
                 if op.atom is .Ref(slot) {
                     stride = caps[slot + 1] - caps[slot]
                     if stride == 0 { continue }
+                    // Before comparing a long capture, rule out lengths that
+                    // cannot put the next mandatory literal in position.
+                    if op.low == 1 && op.high == 1 && pc < bre.code.len() {
+                        let next = bre.code[pc]
+                        if next.low > 0 && next.atom is .Byte(b) &&
+                            (stride >= line.len() - pos || line[pos + stride] != b) {
+                            pc -= 1
+                            break
+                        }
+                    }
                 }
                 let max = std.num.min(op.high, (line.len() - pos) / stride)
                 let n: u64 = 0
                 while n < max {
-                    if budget < stride { return -1 }
+                    if budget < stride { return -2 }
                     budget -= stride
                     let hit = match op.atom {
                         .Byte(b) => b == line[pos],
@@ -258,4 +280,30 @@ test "BRE leave other patterns to libc" {
     for src in [r#"\(abc\)"#, r#"\\1"#, r#"\(a\)*\1"#, r#"\(a\|b\)\1"#, r#"\([[:alpha:]]\)\1"#] {
         assert compile_bre(src) is .None
     }
+}
+
+test "BRE mandatory literals reject long misses without exhausting search" {
+    let .Some(bre) = compile_bre(r#"\(a*\)\1b"#) else { assert false; return }
+    let pairs: [u64; 4] = [0; 4]
+    let line: [u8; 16384] = ['a'; 16384]
+    assert exec_bre(bre, line[..768], 0, mut pairs) == 0
+    assert exec_bre(bre, line, 0, mut pairs) == 0
+    line[16383] = 'b'
+    assert exec_bre(bre, line, 0, mut pairs) == 1
+    assert pairs[0] == 1 && pairs[1] == 16384 && pairs[2] == 1 && pairs[3] == 8192
+}
+
+test "BRE literal filter respects bounds and optional atoms" {
+    let .Some(bre) = compile_bre(r#"\(x*\)\1y\{0,1\}z\{2\}"#) else { assert false; return }
+    let pairs: [u64; 2] = [0; 2]
+    assert exec_bre(bre, "xxzz", 0, mut pairs) == 1
+    assert pairs[0] == 0 && pairs[1] == 4
+    assert exec_bre(bre, "zz", 1, mut pairs) == 0
+}
+
+test "BRE reports budget exhaustion separately from a miss" {
+    let .Some(bre) = compile_bre(r#"^\(a*a*a*a*a*a*\)\1$"#) else { assert false; return }
+    let pairs: [u64; 2] = [0; 2]
+    let line: [u8; 63] = ['a'; 63]
+    assert exec_bre(bre, line, 0, mut pairs) == -2
 }

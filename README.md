@@ -12,7 +12,56 @@ printf 'first\nmiddle\nlast\n' | ./bsed -n '1h;$ { G;p; }'
 printf 'a\nb\nc\n' | ./bsed -n '$!N;P;D'
 ```
 
-## Usage
+## Trying it as `sed`
+
+POSIX is the default. Select **one dialect per invocation** with a leading
+`--mode=gnu`, `--mode=bsd` (macOS), or `--mode=posix`. The flag overrides
+`BSED_MODE`. The modes support common scripts, not every vendor extension.
+
+```sh
+just shim gnu
+PATH="$PWD/.compat/bin/gnu:$PATH" sed -n '0,/^end$/p' input
+just shim bsd
+PATH="$PWD/.compat/bin/bsd:$PATH" sh ./my-script.sh
+```
+
+`just shim` builds `bsed` and writes a local launcher named `sed`. The PATH
+assignment affects only that command and its children; absolute calls to
+`/usr/bin/sed` still use Apple's editor. Nothing is installed system-wide.
+Test scripts on disposable data before using them to change real files.
+
+| | GNU mode | macOS BSD mode |
+| --- | --- | --- |
+| Edit without backup | `./bsed --mode=gnu -i 's/a/b/' file` | `./bsed --mode=bsd -i '' 's/a/b/' file` |
+| Keep a backup | `-i.bak` or `--in-place=.bak` | `-i .bak` or `-i.bak` |
+| Other common options | `-r -s -u -z -b -l N`, long option names | `-r -a -l -u` |
+| At EOF on `N` | Auto-print unless `-n` or `POSIXLY_CORRECT` | Don't auto-print |
+| At `q` | Print first, then pending text | Print first; preserve missing final LF |
+
+GNU mode also supports stepped and relative addresses, `0,/RE/`, `0r`,
+`F Q R T W z`, numeric quit statuses, `M`, `l N`, and replacement case
+conversion. macOS mode uses Darwin's non-enhanced regex syntax on macOS,
+BSD script separators, `,+N`, lazy `w` opens with `-a`, and BSD range and
+unterminated-line behavior. `-s` and both forms of `-i` restart numbering,
+ranges, and hold space for each operand.
+
+**In-place safety.** The input must be a regular file, not a symlink. The
+editor writes a temporary file in the same directory, checks and closes it,
+then renames it over the input. A requested backup uses a hard link and may
+replace an existing backup. GNU suffixes can interpolate `*`. Errors can
+leave earlier files edited or a backup updated; the whole command is not a
+transaction. Hard links to the input continue to name the original data.
+Ownership and ordinary permission bits are retained, not set-ID bits, ACLs
+or extended attributes. A crash can leave a temporary file. As with sed,
+`-n -i` without an explicit print can empty a file; `w` destinations are
+separate writes, not protected by the in-place transaction.
+
+Not implemented: shell execution (`e`, `s///e`), GNU `--debug`,
+`--follow-symlinks`, `--sandbox`, and FreeBSD `-I`, among other extensions.
+Error text, option parsing, regex corner cases and some exit statuses differ.
+`--version` identifies bsed, not GNU sed. See [compatibility testing](tests/upstream/README.md).
+
+## POSIX usage
 
 ```text
 bsed [-En] [--] SCRIPT [FILE ...]
@@ -49,7 +98,7 @@ executed, even if it did not match. Use `\n` in an RE to match an embedded
 newline. In a replacement or `a`, `i`, `c` text, escape an actual newline
 with a backslash to continue onto another line.
 
-## Compatibility notes
+## Default-mode compatibility notes
 
 - `N` at EOF exits **without** automatically printing the old pattern space.
   Queued `a` and `r` output is written before `q`, but after automatic
@@ -61,7 +110,7 @@ with a backslash to continue onto another line.
   missing final newline; `q` finishes a pending output line. Use `LC_ALL=C`
   for arbitrary bytes. UTF-8 locales support multibyte characters in scripts,
   delimiters, translations and listings. Other multibyte encodings are not
-  supported. GNU/BSD extensions such as in-place editing are not the target.
+  supported. Use a vendor mode for in-place editing.
 - Regular expressions use the host libc via `regex.c` (`REG_STARTEND` is
   required). On macOS, `bre.blood` handles a subset of backreferences that
   Darwin matches incorrectly, with a work limit for pathological backtracking.
@@ -73,7 +122,13 @@ with a backslash to continue onto another line.
 `package.blood` pins Blood 0.0.19. Building also needs a C compiler and system
 headers. `just test` builds the CLI, runs compiler checks, lint and unit tests,
 then compares output bytes in `tests/smoke.sh`, `tests/posix.sh`,
-`tests/files.sh` and `tests/utf8.sh`. The UTF-8 suite skips if no suitable
-locale is installed. Each script accepts a path to another editor for
+`tests/files.sh`, `tests/utf8.sh` and `tests/modes.py` (Python 3). The UTF-8 suite skips if no suitable
+locale is installed. The shell scripts accept a path to another editor for
 comparison, for example `sh tests/posix.sh /usr/bin/sed`. Vendor dialects
 are useful references, not interchangeable test oracles.
+
+
+`just compat` is a **separate, opt-in** networked compatibility run. It
+builds a pinned GNU reference and runs seven upstream sources plus seeded
+GNU/macOS comparisons. See [the runner guide](tests/upstream/README.md)
+for prerequisites, coverage, report format and limitations.

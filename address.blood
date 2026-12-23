@@ -1,48 +1,178 @@
 namespace bsed
 
 @derive(Copy)
-priv struct RegexError {}
+priv struct RegexError { budget: bool = false }
+
+// A numeric GNU start can be reached late, but never reopened once closed.
+// Other starts can match again, with a fresh endpoint for +N and ~N.
+@derive(Copy)
+priv struct RangeState {
+    active: bool = false
+    started: bool = false
+    end_line: u64 = 0 // Computed relative end or candidate last line.
+}
 
 priv fn accepts(address: Address, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>) -> bool
     needs { Rx, std.sys.Fs, std.sys.Stdio } fails { RegexError } {
     match address {
         .All => true,
         .Number(n) => n == input.number,
+        // The parser folds a zero stride into a plain number.
+        .Step(first, stride) => input.number >= first && (input.number - first) % stride == 0,
+        .Plus(_) | .Multiple(_) => false, // Only valid as range ends.
         .Last => is_last(mut input, files),
         .Regex(index) => {
             let result = matches(mut matcher, index, pattern.data)
-            if result < 0 { fail RegexError {} }
+            if result < 0 { fail RegexError { budget: result == -2 } }
             result == 1
         },
     }
 }
 
-// A range is local to a particular instruction. A second regular expression
-// must not be evaluated on the same pattern space that opened the range.
-priv fn select_step(step: Step, mut active: bool, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>) -> bool
+priv fn in_range(step: Step, mut state: RangeState, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>, dialect: Dialect) -> bool
     needs { Rx, std.sys.Fs, std.sys.Stdio } fails { RegexError } {
-    if step.second is .All {
-        return accepts(step.first, pattern, mut matcher, mut input, files)? != step.invert
+    let line = input.number
+    // D or a branch may revisit a deferred $ on the same input line.
+    // Advancing to a new line already proves the previous one wasn't last.
+    if dialect is .Gnu && state.active && step.second is .Last && state.end_line == line {
+        state.active = !is_last(mut input, files)
     }
-    // A range ending at $ never has to close for later cycles. Only c
-    // needs to distinguish the last line to know when to emit its text.
-    if step.second is .Last && !(step.command is .Change(_)) {
-        if !active { active = accepts(step.first, pattern, mut matcher, mut input, files)? }
-        return active != step.invert
-    }
-    if active {
-        if step.second is .Number(end) {
-            active = input.number < end
-            return (input.number <= end) != step.invert
+    let opening = !state.active
+    if opening {
+        if dialect is .Gnu && step.first is .Number(start) {
+            if state.started || line < start { return false }
+            state.started = true
+            // 0,/re/ starts before input, so even the first visit tests re.
+            opening = start != 0
+            // A skipped numeric range is empty if both bounds are behind us.
+            if step.second is .Number(end) && line > start && line > end { return false }
+        } else if !accepts(step.first, pattern, mut matcher, mut input, files)? {
+            return false
         }
-        active = !accepts(step.second, pattern, mut matcher, mut input, files)?
-        return !step.invert
     }
-    if !accepts(step.first, pattern, mut matcher, mut input, files)? { return step.invert }
-    active = match step.second {
-        .Number(end) => input.number < end,
-        .Last => !is_last(mut input, files),
-        _ => true,
+
+    match step.second {
+        .Number(end) => {
+            state.active = line < end
+            // A reverse range includes its opener, but skipping an absolute
+            // end while active must not select the line beyond it.
+            return opening || line <= end
+        },
+        .Plus(n) | .Multiple(n) => {
+            if opening {
+                let distance = if step.second is .Multiple(_) && n != 0 { n - line % n } else { n }
+                state.end_line = line + std.num.min(distance, std.u64.MAX - line)
+            }
+            // Unlike an absolute end, the first visit at or past it counts.
+            state.active = line < state.end_line
+        },
+        .Regex(_) if opening => state.active = true,
+        // Only c needs to resolve $ before executing on this visit.
+        .Last if !(step.command is .Change(_)) => {
+            state.end_line = line
+            state.active = true
+        },
+        _ => state.active = !accepts(step.second, pattern, mut matcher, mut input, files)?,
     }
-    !step.invert
+    true
+}
+
+priv fn select_step(step: Step, mut state: RangeState, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>, dialect: Dialect) -> bool
+    needs { Rx, std.sys.Fs, std.sys.Stdio } fails { RegexError } {
+    let selected = if step.second is .All {
+        accepts(step.first, pattern, mut matcher, mut input, files)?
+    } else {
+        in_range(step, mut state, pattern, mut matcher, mut input, files, dialect)?
+    }
+    selected != step.invert
+}
+
+test "GNU numeric ranges catch up on a skipped start only once" {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null } {
+        let input = new_input()
+        let pattern = Space { data: std.bytes.Bytes.new() }
+        let matcher = Matcher { programs: [], utf8: true }
+        let state = RangeState {}
+        let step = Step { first: .Number(2), second: .Number(4), command: .Change([]) }
+        input.number = 3
+        assert !select_step(step, mut state, pattern, mut matcher, mut input, [], .Posix)?
+        assert !select_step(step, mut state, pattern, mut matcher, mut input, [], .Bsd)?
+        assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+        assert state.active
+        input.number = 4
+        assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+        assert !state.active
+        assert !select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+        state = RangeState {}
+        input.number = 5
+        assert !select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+    }
+}
+
+test "zero start tests the end regex immediately, a skipped start defers it" {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null } {
+        let script = Script { steps: [], expressions: [Expression { source: "a" }] }
+        let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
+        defer free_regex()
+        let input = new_input()
+        let pattern = Space { data: std.bytes.Bytes.new() }
+        pattern.data.push_byte('a')
+        let state = RangeState {}
+        let step = Step { first: .Number(0), second: .Regex(1), command: .Print }
+        input.number = 3
+        assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+        assert !state.active
+        input.number = 4
+        assert !select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+        step.first = .Number(1)
+        state = RangeState {}
+        assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+        assert state.active
+        input.number = 5
+        assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+        assert !state.active
+    }
+}
+
+test "stepped ranges rearm and relative ends include the first visit past the limit" {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null } {
+        let input = new_input()
+        let pattern = Space { data: std.bytes.Bytes.new() }
+        let matcher = Matcher { programs: [], utf8: true }
+        for end in [Address.Plus(2), Address.Multiple(2)] {
+            let step = Step { first: .Step(0, 2), second: end, command: .Change([]) }
+            let state = RangeState {}
+            input.number = 1
+            assert !select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+            input.number = 2
+            assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+            assert state.active
+            input.number = 3
+            assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+            assert state.active
+            input.number = 5
+            assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+            assert !state.active
+            input.number = 6
+            assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+            assert state.active
+            input.number = 8
+            assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+            assert !state.active
+        }
+    }
+}
+
+test "GNU defers a dollar end until a same-line revisit needs it" {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null } {
+        let input = new_input()
+        let pattern = Space { data: std.bytes.Bytes.new() }
+        let matcher = Matcher { programs: [], utf8: true }
+        let state = RangeState {}
+        let step = Step { first: .Number(1), second: .Last, command: .Print }
+        input.number = 2
+        assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+        assert input.next == 0
+        assert !select_step(step, mut state, pattern, mut matcher, mut input, [], .Gnu)?
+    }
 }

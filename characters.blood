@@ -67,8 +67,8 @@ priv fn list_escape(b: u8) -> u8 {
 }
 
 // Reserve column 70 for the continuation backslash or final dollar sign.
-priv fn list_fold(mut column: u64, width: u64, mut out: std.bytes.Bytes) {
-    if column + width >= 70 {
+priv fn list_fold(mut column: u64, width: u64, limit: u64, mut out: std.bytes.Bytes) {
+    if limit > 0 && column + width >= limit {
         out.push_str("\\\n")
         column = 0
     }
@@ -76,7 +76,11 @@ priv fn list_fold(mut column: u64, width: u64, mut out: std.bytes.Bytes) {
 }
 
 priv fn list_line(line: [u8], mut out: std.bytes.Bytes) needs { Characters } {
-    let utf8 = utf8_locale()
+    list_records(line, mut out, .Posix, 70, '\n')
+}
+
+priv fn list_records(line: [u8], mut out: std.bytes.Bytes, dialect: Dialect, limit: u64, delimiter: u8) needs { Characters } {
+    let utf8 = utf8_locale() && !(dialect is .Gnu)
     let column: u64 = 0
     let at: u64 = 0
     while at < line.len() {
@@ -86,7 +90,7 @@ priv fn list_line(line: [u8], mut out: std.bytes.Bytes) needs { Characters } {
         if b >= 194 && utf8 {
             if (try std.bytes.decode_utf8_at(line, at)) is .Ok(d) {
                 if Characters.printable(d.c) != 0 {
-                    list_fold(mut column, 1, mut out)
+                    list_fold(mut column, 1, limit, mut out)
                     out.push_bytes(line[at..at + d.len])
                     at += d.len
                     continue
@@ -95,22 +99,22 @@ priv fn list_line(line: [u8], mut out: std.bytes.Bytes) needs { Characters } {
         }
         // The l command marks the end of *each* line. LF is not one
         // of its named escapes, even in a multiline pattern space.
-        if b == '\n' {
+        if b == '\n' && !(dialect is .Gnu) {
             out.push_str("$$\n")
             column = 0
             at += 1
             continue
         }
-        let escape = list_escape(b)
+        let escape: u8 = if b == '\n' { 'n' } else { list_escape(b) }
         if escape != 0 {
-            list_fold(mut column, 2, mut out)
+            list_fold(mut column, 2, limit, mut out)
             out.push_byte('\\')
             out.push_byte(escape)
         } else if b >= ' ' && b <= '~' {
-            list_fold(mut column, 1, mut out)
+            list_fold(mut column, 1, limit, mut out)
             out.push_byte(b)
         } else {
-            list_fold(mut column, 4, mut out)
+            list_fold(mut column, 4, limit, mut out)
             out.push_byte('\\')
             out.push_byte('0' + b / 64)
             out.push_byte('0' + b / 8 % 8)
@@ -118,7 +122,8 @@ priv fn list_line(line: [u8], mut out: std.bytes.Bytes) needs { Characters } {
         }
         at += 1
     }
-    out.push_str("$$\n")
+    out.push_byte('$')
+    out.push_byte(delimiter)
 }
 
 test "list appends, names controls, and escapes binary data in octal" {

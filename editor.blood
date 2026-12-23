@@ -5,19 +5,26 @@ namespace bsed
 priv fn before_read(script: Script, input: Input, mut out: Output)
     needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if !out.queued.is_empty() { drain_queue(script, mut out)? }
-    if out.data.len() >= 65536 || input.at == input.buffer.len() { flush_output(mut out)? }
+    if out.data.is_empty() { return }
+    // A buffered fragment is not a complete next record. Flush before
+    // read_line can block on a refill, including on a half-written pipe.
+    let bytes = input.buffer.view_of()
+    if input.unbuffered || out.data.len() >= 65536 ||
+        std.bytes.find_byte(bytes, input.at, bytes.len(), input.delimiter) == bytes.len() {
+        flush_output(mut out)?
+    }
 }
 
-priv fn execute(script: Script, opts: Options, mut matcher: Matcher, mut input: Input, mut files: Vec<Destination>, mut out: Output)
-    needs { std.sys.Stdio, std.sys.Fs, Rx, Characters } fails { std.sys.IoError, RegexError } {
+priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: Matcher, mut input: Input, mut files: Vec<Destination>, mut out: Output)
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters } fails { std.sys.IoError, RegexError, DestinationError } {
     let pattern = Space { data: std.bytes.Bytes.new() }
     let hold = Space { data: std.bytes.Bytes.new() }
     let scratch = std.bytes.Bytes.new()
-    let ranges: Vec<bool> = []
-    for _step in script.steps { ranges.push(false) }
+    let ranges: Vec<RangeState> = []
+    for _step in script.steps { ranges.push(RangeState {}) }
     loop {
         before_read(script, input, mut out)?
-        if !read_line(mut input, opts.files, mut pattern.data) { return }
+        if !read_line(mut input, operands, mut pattern.data) { return }
         pattern.terminated = input.terminated
         let changed = false
         let pc: u64 = 0
@@ -27,12 +34,13 @@ priv fn execute(script: Script, opts: Options, mut matcher: Matcher, mut input: 
             let step = script.steps[pc]
             // A $ address may block on lookahead. Publish earlier output
             // first, without draining a/r until a command requests input.
-            if input.at == input.buffer.len() && (step.first is .Last || step.second is .Last) {
+            if input.at == input.buffer.len() && (step.first is .Last || step.second is .Last ||
+                (opts.dialect is .Bsd && step.command is .Change(_))) {
                 flush_output(mut out)?
             }
-            let active = ranges[pc]
-            let selected = select_step(step, mut active, pattern, mut matcher, mut input, opts.files)?
-            ranges[pc] = active
+            let state = ranges[pc]
+            let selected = select_step(step, mut state, pattern, mut matcher, mut input, operands, opts.dialect)?
+            ranges[pc] = state
             pc += 1
             if !selected {
                 if step.command is .Group(target) { pc = target }
@@ -41,6 +49,15 @@ priv fn execute(script: Script, opts: Options, mut matcher: Matcher, mut input: 
             match step.command {
                 .Label | .Group(_) => {},
                 .Branch(target) => pc = target,
+                .TestNot(target) => {
+                    if !changed { pc = target }
+                    changed = false
+                },
+                .Clear => pattern.data.clear(),
+                .FileName => {
+                    let path = if operands.is_empty() { "-" } else { operands[input.current - 1] }
+                    emit(mut out, script_bytes(path, input.utf8), true)
+                },
                 .Test(target) => {
                     if changed { pc = target }
                     changed = false
@@ -48,7 +65,7 @@ priv fn execute(script: Script, opts: Options, mut matcher: Matcher, mut input: 
                 .Print => emit(mut out, pattern.data, pattern.terminated),
                 .FirstPrint => {
                     let bytes = pattern.data.view_of()
-                    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+                    let end = std.bytes.find_byte(bytes, 0, bytes.len(), input.delimiter)
                     emit(mut out, bytes[..end], end < bytes.len() || pattern.terminated)
                 },
                 .Delete => {
@@ -57,68 +74,95 @@ priv fn execute(script: Script, opts: Options, mut matcher: Matcher, mut input: 
                 },
                 .FirstDelete => {
                     let bytes = pattern.data.view_of()
-                    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+                    let end = std.bytes.find_byte(bytes, 0, bytes.len(), input.delimiter)
                     if end == bytes.len() { deleted = true; break }
                     pattern.data.consume(end + 1)
                     pc = 0
                 },
-                .Quit => {
-                    // POSIX Issue 8 schedules a/r before executing q.
-                    drain_queue(script, mut out)?
+                .QuietQuit(code) => { input.quit = true; input.quit_code = code; return },
+                .Quit(code) => {
+                    input.quit_code = code
+                    input.quit = true
+                    // POSIX schedules a/r before q; GNU and BSD print first.
+                    if opts.dialect is .Posix { drain_queue(script, mut out)? }
                     if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
                     separate(mut out)
+                    drain_queue(script, mut out)?
                     return
                 },
                 .Next => {
                     if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
                     before_read(script, input, mut out)?
-                    if !read_line(mut input, opts.files, mut pattern.data) { return }
+                    if !read_line(mut input, operands, mut pattern.data) { return }
                     pattern.terminated = input.terminated
                     changed = false
                 },
                 .NextAppend => {
+                    if opts.dialect is .Gnu && !opts.posix_env {
+                        flush_output(mut out)?
+                        if is_last(mut input, operands) {
+                            if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
+                            drain_queue(script, mut out)?
+                            return
+                        }
+                    }
                     before_read(script, input, mut out)?
                     // POSIX N at EOF does not auto-print the old pattern space.
-                    if !read_line(mut input, opts.files, mut scratch) { return }
-                    pattern.data.push_byte('\n')
+                    if !read_line(mut input, operands, mut scratch) { return }
+                    pattern.data.push_byte(input.delimiter)
                     pattern.data.push_bytes(scratch)
                     pattern.terminated = input.terminated
                     changed = false
                 },
-                .Hold => transfer(mut hold, pattern, false),
-                .HoldAppend => transfer(mut hold, pattern, true),
-                .Get => transfer(mut pattern, hold, false),
-                .GetAppend => transfer(mut pattern, hold, true),
+                .Hold => transfer(mut hold, pattern, false, input.delimiter),
+                .HoldAppend => transfer(mut hold, pattern, true, input.delimiter),
+                .Get => transfer(mut pattern, hold, false, input.delimiter),
+                .GetAppend => transfer(mut pattern, hold, true, input.delimiter),
                 .Exchange => std.mem.swap(mut pattern, mut hold),
                 .LineNumber => {
                     separate(mut out)
                     out.data.push_u64(input.number)
-                    out.data.push_byte('\n')
+                    out.data.push_byte(input.delimiter)
                 },
-                .List => {
+                .List(width) => {
                     separate(mut out)
-                    list_line(pattern.data, mut out.data)
+                    list_records(pattern.data, mut out.data, opts.dialect, width ?? opts.width, input.delimiter)
                 },
-                .Append(_) | .Read(_) => out.queued.push(pc - 1),
+                .ReadFirst(path) => copy_file(path, mut out)?,
+                .Append(_) | .Read(_) | .ReadLine(_) => out.queued.push(pc - 1),
                 .Insert(text) => emit(mut out, text, true),
                 .Change(text) => {
-                    if !active || step.invert { emit(mut out, text, true) }
+                    // Darwin emits c text at a range end or EOF, even for
+                    // an inverted selection whose range didn't open here.
+                    let emit_text = if opts.dialect is .Bsd && !(step.second is .All) {
+                        (!step.invert && !state.active) || is_last(mut input, operands)
+                    } else { !state.active || step.invert }
+                    if emit_text {
+                        emit(mut out, text, true)
+                    }
                     deleted = true
                     break
                 },
-                .Write(path) => write_pattern(path, pattern, mut files)?,
+                .WriteFirst(path) => {
+                    let bytes = pattern.data.view_of()
+                    let end = std.bytes.find_byte(bytes, 0, bytes.len(), input.delimiter)
+                    let first = Space { data: std.bytes.Bytes.new(), terminated: end < bytes.len() || pattern.terminated }
+                    first.data.push_bytes(bytes[..end])
+                    write_selected(path, first, mut out, opts.lazy, mut files)?
+                },
+                .Write(path) => write_selected(path, pattern, mut out, opts.lazy, mut files)?,
                 .Translate(from, to) => {
                     translate(pattern.data, from, to, mut scratch)
                     std.mem.swap(mut pattern.data, mut scratch)
                 },
                 .Substitute(sub) => {
                     let status = substitute(mut matcher, sub, pattern.data, mut scratch)
-                    if status < 0 { fail RegexError {} }
+                    if status < 0 { fail RegexError { budget: status == -2 } }
                     if status == 1 {
                         changed = true
                         std.mem.swap(mut pattern.data, mut scratch)
                         if sub.print { emit(mut out, pattern.data, pattern.terminated) }
-                        if !sub.write.is_empty() { write_pattern(sub.write, pattern, mut files)? }
+                        if !sub.write.is_empty() { write_selected(sub.write, pattern, mut out, opts.lazy, mut files)? }
                     }
                 },
             }

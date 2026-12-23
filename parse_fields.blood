@@ -2,12 +2,13 @@ namespace bsed
 
 // All cursor offsets are byte offsets on character boundaries. A delimiter,
 // unlike a command verb, need not be ASCII.
-priv fn delimiter(text: str, mut at: u64) -> str fails { std.Malformed } {
+priv fn delimiter(text: str, mut at: u64, utf8: bool, dialect: Dialect) -> str fails { std.Malformed } {
     if at == text.len() || text.byte(at) == '\n' || text.byte(at) == '\\' {
         fail std.Malformed { at }
     }
     let start = at
     at += std.text.decode_char(text, at).len
+    if utf8 && !(dialect is .Posix) && at - start > 1 { fail std.Malformed { at: start } }
     text[start..at].clone()
 }
 
@@ -21,7 +22,17 @@ priv enum Field {
 
 // In a replacement, leave references and quoted & and backslash for the
 // expander. In a pattern, leave RE quoting to the regular expression engine.
-priv fn quoted(mut out: str, ch: str, sep: str, kind: Field) {
+priv fn quoted(mut out: str, ch: str, sep: str, kind: Field, dialect: Dialect) {
+    if dialect is .Gnu {
+        // Normalize escapes only after the delimiters have been removed.
+        if ch != sep || (kind is .Replacement && ch == "&") { out.push("\\") }
+        out.push(ch)
+        return
+    }
+    if dialect is .Bsd && (kind is .Text || (kind is .Replacement && ch == "0")) {
+        out.push(ch)
+        return
+    }
     if ch == sep && !(kind is .Translation && ch == "n") {
         if kind is .Replacement && ch == "&" { out.push("\\") }
         if kind is .Pattern {
@@ -55,7 +66,7 @@ priv fn quoted(mut out: str, ch: str, sep: str, kind: Field) {
 // Stop before the newline for a/c/i, after the closing delimiter otherwise.
 // Inside [...] the initial ] is data, and [:...:], [. ... .] and [=...=]
 // have their own closing brackets. None of these can terminate the RE.
-priv fn field(text: str, mut at: u64, sep: str, kind: Field) -> str fails { std.Malformed } {
+priv fn scan_field(text: str, mut at: u64, sep: str, kind: Field, dialect: Dialect) -> str fails { std.Malformed } {
     let out = ""
     let bracket = false
     let nested: u8 = 0
@@ -67,10 +78,13 @@ priv fn field(text: str, mut at: u64, sep: str, kind: Field) -> str fails { std.
         // Backslash is ordinary inside brackets, even before a delimiter,
         // a nested class opener, or the closing mark of a collating symbol.
         if !bracket && b == '\\' {
-            if at == text.len() { fail std.Malformed { at } }
+            if at == text.len() {
+                if kind is .Text && !(dialect is .Posix) { break }
+                fail std.Malformed { at }
+            }
             let escaped = at
             at += std.text.decode_char(text, at).len
-            quoted(mut out, text[escaped..at], sep, kind)
+            quoted(mut out, text[escaped..at], sep, kind, dialect)
             continue
         }
         if !bracket && text[start..at] == sep { return out }
@@ -100,10 +114,106 @@ priv fn field(text: str, mut at: u64, sep: str, kind: Field) -> str fails { std.
     fail std.Malformed { at }
 }
 
-priv fn translation(text: str, mut at: u64) -> Command fails { std.Malformed } {
-    let sep = delimiter(text, mut at)?
-    let from = field(text, mut at, sep, .Translation)?
-    let to = field(text, mut at, sep, .Translation)?
+// Numeric escapes denote bytes, not Unicode code points. A missing digit
+// quotes the introducer itself, e.g. \x with no following hex digit.
+priv fn numeric_escape(raw: [u8], mut at: u64, marker: u8) -> u8 {
+    let base: u32 = if marker == 'x' { 16 } else if marker == 'o' { 8 } else { 10 }
+    let limit: u64 = if marker == 'x' { 2 } else { 3 }
+    let start = at
+    let n: u32 = 0
+    while at < raw.len() && at - start < limit {
+        let b = raw[at]
+        let value: u8 = if digit(b) { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { break }
+        if value.to_u32() >= base { break }
+        n = n * base + value.to_u32()
+        at += 1
+    }
+    if at == start { return marker }
+    (n % 256).to_u8()
+}
+
+// GNU normalizes escapes even inside bracket expressions. Preserve RE
+// operators, references and case directives for their respective engines.
+priv fn gnu_escapes(raw: [u8], kind: Field) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    while at < raw.len() {
+        let b = raw[at]
+        at += 1
+        if b != '\\' || at == raw.len() {
+            out.push_byte(b)
+            continue
+        }
+        let ch = raw[at]
+        at += 1
+        let value: u8 = match ch {
+            'a' => 7,
+            'f' => 12,
+            'n' | '\n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => 11,
+            'x' | 'o' | 'd' => {
+                let v = numeric_escape(raw, mut at, ch)
+                if kind is .Replacement && (v == '&' || v == '\\') { out.push_byte('\\') }
+                v
+            },
+            'c' => {
+                if at == raw.len() { break }
+                let c = raw[at]
+                at += 1
+                if c >= 'a' && c <= 'z' { c -= 32 }
+                c ^ 64
+            },
+            _ => {
+                let directive = ch == 'l' || ch == 'u' || ch == 'L' || ch == 'U' || ch == 'E'
+                if kind is .Pattern || (kind is .Replacement && (directive || digit(ch) || ch == '&' || ch == '\\')) {
+                    out.push_byte('\\')
+                }
+                ch
+            },
+        }
+        out.push_byte(value)
+    }
+    out.into_vec()
+}
+
+priv fn field_bytes(text: str, mut at: u64, sep: str, kind: Field, utf8: bool, dialect: Dialect) -> Vec<u8> fails { std.Malformed } {
+    let raw = script_bytes(scan_field(text, mut at, sep, kind, dialect)?, utf8)
+    if dialect is .Gnu { return gnu_escapes(raw, kind) }
+    raw
+}
+
+priv fn field(text: str, mut at: u64, sep: str, kind: Field, utf8: bool, dialect: Dialect) -> str fails { std.Malformed } {
+    if !(dialect is .Gnu) { return scan_field(text, mut at, sep, kind, dialect)? }
+    let raw = field_bytes(text, mut at, sep, kind, utf8, dialect)?
+    if utf8 { return std.bytes.to_str(raw)? }
+    encode_bytes(raw)
+}
+
+priv fn text_command(text: str, mut at: u64, op: u8, utf8: bool, dialect: Dialect) -> Command fails { std.Malformed } {
+    blanks(text, mut at)
+    if take_byte(text, mut at, '\\') {
+        // A terminal continuation has no text at all, not an empty line.
+        if at == text.len() && !(dialect is .Posix) {
+            if op == 'c' { return .Delete }
+            return .Label
+        }
+        if !take_byte(text, mut at, '\n') && !(dialect is .Gnu) { fail std.Malformed { at } }
+    } else if dialect is .Bsd || at == text.len() || (text.byte(at) == '\n' && dialect is .Posix) {
+        fail std.Malformed { at }
+    }
+    let payload = field_bytes(text, mut at, "", .Text, utf8, dialect)?
+    if op == 'a' { .Append(payload) } else if op == 'i' { .Insert(payload) } else { .Change(payload) }
+}
+
+priv fn translation(text: str, mut at: u64, utf8: bool, dialect: Dialect) -> Command fails { std.Malformed } {
+    let sep = delimiter(text, mut at, utf8, dialect)?
+    let from = field(text, mut at, sep, .Translation, utf8, dialect)?
+    let to = field(text, mut at, sep, .Translation, utf8, dialect)?
     .Translate(from, to)
 }
 
@@ -119,4 +229,40 @@ test "quoted dot delimiter keeps its RE meaning, not in replacements" {
     assert script.expressions[0].source == "."
     assert script.expressions[1].source == "a.b"
     assert script.steps[0].command is .Substitute(sub) && std.bytes.eq(sub.replacement, ".")
+}
+
+test "GNU text keeps inline indentation after a backslash and joins continued lines" {
+    let script = parse_dialect("/1/a\\\\t\\rzero\\none\\\\ntwo\\\\\\\nthree\ni\\  hi\nc\np", true, .Gnu)?
+    let .Append(a) = script.steps[0].command else { assert false; return }
+    assert std.bytes.eq(a, "\t\rzero\none\\ntwo\\\nthree")
+    let .Insert(i) = script.steps[1].command else { assert false; return }
+    assert std.bytes.eq(i, "  hi")
+    let .Change(c) = script.steps[2].command else { assert false; return }
+    assert c.is_empty()
+    assert script.steps[3].command is .Print
+    assert parse_dialect("a\\", true, .Gnu)?.steps[0].command is .Label
+    assert parse_dialect("c\\", true, .Gnu)?.steps[0].command is .Delete
+    let bsd = parse_dialect("a\\\n  hi\\n\\t", true, .Bsd)?
+    let .Append(b) = bsd.steps[0].command else { assert false; return }
+    assert std.bytes.eq(b, "  hint")
+}
+
+test "GNU escapes normalize after delimiter scanning and preserve regex and case operators" {
+    let script = parse_dialect(r#"s/[^\n\t]\b\w/\U&\E\l\1\u\0\L\x26\x5c/;s[\[\[][X[;y/a\bc/de\f/"#, true, .Gnu)?
+    assert script.expressions[0].source == "[^\n\t]\\b\\w"
+    assert script.expressions[1].source == "[[]"
+    let .Substitute(sub) = script.steps[0].command else { assert false; return }
+    assert std.bytes.eq(sub.replacement, r#"\U&\E\l\1\u\0\L\&\\"#)
+    let .Translate(from, to) = script.steps[2].command else { assert false; return }
+    assert from == "abc" && to == "de\x0c"
+}
+
+test "GNU numeric escapes produce raw bytes independent of script encoding" {
+    for utf8 in [true, false] {
+        let script = parse_dialect(r#"s/\x41/\xFF\o101\d000\cA\a\v/"#, utf8, .Gnu)?
+        assert script.expressions[0].source == "A"
+        let .Substitute(sub) = script.steps[0].command else { assert false; return }
+        let expected: [u8; 6] = [255, 65, 0, 1, 7, 11]
+        assert std.bytes.eq(sub.replacement, expected)
+    }
 }

@@ -3,10 +3,11 @@ namespace bsed
 priv extern service Rx {
     fn init_locale() = "bsed_rx_init_locale"
     fn prepare(n: u64) -> bool = "bsed_rx_prepare"
-    fn add(source: [u8], extended: bool, insensitive: bool, allow_fold: bool) -> bool = "bsed_rx_add"
+    fn add(source: [u8], extended: bool, insensitive: bool, allow_fold: bool, bsd: bool, gnu: bool, multiline: bool) -> bool = "bsed_rx_add"
     fn valid(index: u64, group: u64) -> bool = "bsed_rx_valid"
     fn exec(index: u64, fold: bool, line: [u8], start: u64, mut pairs: [u64]) -> i32 = "bsed_rx_exec"
     fn width(src: [u8]) -> u64 = "bsed_rx_width"
+    fn change_case(cp: u32, upper: bool) -> u32 = "bsed_rx_change_case"
     fn free() = "bsed_rx_free"
 }
 
@@ -32,25 +33,129 @@ priv fn last_group(replacement: [u8]) -> u64 {
 // the last one executed (including misses), not the last one in script order.
 priv struct Matcher {
     last: u64 = 0
-    fold: bool = false
     utf8: bool
+    dialect: Dialect = .Posix
     byte_line: bool = false
     programs: Vec<Option<Bre>>
 }
 
+// Keep bracket contents opaque, including a literal initial ] and the
+// closing ] of a nested character class, equivalence or collating element.
+priv fn gnu_bracket_end(src: [u8], mut at: u64) -> bool {
+    if at < src.len() && src[at] == '^' { at += 1 }
+    let first = at
+    let non_colon = false
+    if at < src.len() && src[at] == ']' { at += 1 }
+    while at < src.len() {
+        let c = src[at]
+        at += 1
+        if c == ']' {
+            // GNU diagnoses [:name:] when the outer brackets were omitted.
+            return !(non_colon && at >= first + 4 && src[first] == ':' && src[at - 2] == ':')
+        }
+        if c != ':' { non_colon = true }
+        if c == '[' && at < src.len() {
+            let mark = src[at]
+            if mark == '.' || mark == ':' || mark == '=' {
+                at += 1
+                while at + 1 < src.len() && !(src[at] == mark && src[at + 1] == ']') { at += 1 }
+                if at + 1 >= src.len() { return false }
+                at += 2
+            }
+        }
+    }
+    false
+}
+
+// TRE's enhanced syntax differs from GNU even for BREs. Normalize after
+// script escapes are decoded, but before compiling either matching path.
+priv fn gnu_tre_pattern(src: [u8], extended: bool, mut multiline: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let at: u64 = 0
+    let needs_newline = false
+    let branch_start = true
+    let after_bar = false
+    let repeat: u8 = 0
+    while at < src.len() {
+        let begin = at
+        let quoted = src[at] == '\\'
+        if quoted {
+            at += 1
+            if at == src.len() { return [] }
+        }
+        let c = src[at]
+        at += 1
+        let op = quoted != extended
+        let bar = op && c == '|'
+        // TRE rejects empty alternatives. A zero count adds no capture.
+        if branch_start && (bar || (after_bar && op && c == ')')) {
+            if extended { out.push_str(".{0}") } else { out.push_str(".\\{0\\}") }
+        }
+        let quantifier = (!quoted && c == '*') || (op && (c == '+' || c == '?'))
+        if quantifier && !branch_start {
+            // GNU composes repetitions greedily, so +? is *, not lazy +.
+            if repeat == 0 {
+                out.push_bytes(src[begin..at])
+                repeat = c
+            } else if repeat != c && repeat != '*' {
+                out.resize(out.len() - (if extended { 1 } else { 2 }), 0)
+                out.push_byte('*')
+                repeat = '*'
+            }
+            continue
+        }
+        repeat = 0
+        after_bar = bar
+        branch_start = bar || (op && c == '(')
+        if !quoted && (c == '^' || c == '$' || c == '.' || (c == '[' && at < src.len() && src[at] == '^')) {
+            needs_newline = true
+        }
+        if !quoted && c == '[' {
+            if !gnu_bracket_end(src, mut at) { return [] }
+        } else if quoted && (c == '`' || c == '\'') {
+            out.push_byte(if c == '`' { '^' } else { '$' })
+            continue
+        } else if quoted && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '0') {
+            // In particular \D is a literal D, not TRE's non-digit class.
+            if c == 'b' || c == 'B' || c == 's' || c == 'S' || c == 'w' || c == 'W' { out.push_byte('\\') }
+            out.push_byte(c)
+            continue
+        } else if op && c == '{' {
+            out.push_bytes(src[begin..at])
+            if at < src.len() && src[at] == ',' { out.push_byte('0') }
+            else if at == src.len() || !digit(src[at]) { return [] }
+            continue
+        }
+        out.push_bytes(src[begin..at])
+    }
+    if after_bar {
+        if extended { out.push_str(".{0}") } else { out.push_str(".\\{0\\}") }
+    }
+    // Do not turn absolute buffer anchors into line anchors just because
+    // M was specified. REG_NEWLINE only matters for ^, $, . and [^...].
+    multiline = multiline && needs_newline
+    out.into_vec()
+}
+
 priv fn compile_regex(script: Script, extended: bool, utf8: bool) -> Option<Matcher> needs { Rx } {
+    compile_dialect_regex(script, extended, utf8, .Posix)
+}
+
+priv fn compile_dialect_regex(script: Script, extended: bool, utf8: bool, dialect: Dialect) -> Option<Matcher> needs { Rx } {
     let programs: Vec<Option<Bre>> = []
     if !Rx.prepare(script.expressions.len()) { return .None }
     let allow_fold = for step in script.steps {
-        if step.command is .Substitute(sub) && sub.reuse_insensitive { break true }
+        if !(dialect is .Bsd) && step.command is .Substitute(sub) && sub.reuse_insensitive { break true }
     } else { false }
     for expr in script.expressions {
         let source = script_bytes(expr.source, utf8)
-        if !Rx.add(source, extended, expr.insensitive, allow_fold) {
+        let multiline = expr.multiline
+        if std.os.macos() && dialect is .Gnu { source = gnu_tre_pattern(source, extended, mut multiline) }
+        if !Rx.add(source, extended, expr.insensitive, allow_fold, dialect is .Bsd, dialect is .Gnu, multiline) {
             free_regex()
             return .None
         }
-        if std.os.macos() && !extended && !expr.insensitive {
+        if std.os.macos() && !extended && !expr.insensitive && !expr.multiline {
             programs.push(compile_bre(source))
         } else {
             programs.push(.None)
@@ -65,18 +170,18 @@ priv fn compile_regex(script: Script, extended: bool, utf8: bool) -> Option<Matc
             }
         }
     }
-    .Some(Matcher { programs, utf8 })
+    .Some(Matcher { programs, utf8, dialect })
 }
 
 priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: u64, mut pairs: [u64]) -> i32 needs { Rx } {
     if index != 0 {
         matcher.last = index
-        matcher.fold = false
     }
-    if fold { matcher.fold = true }
+    // A flag on an empty RE is local to this substitution.
+    let local_fold = fold && !(matcher.dialect is .Bsd)
     let id = matcher.last
     if id == 0 || id > matcher.programs.len() { return -1 }
-    if !matcher.fold && matcher.programs[id - 1] is .Some(program) {
+    if !local_fold && matcher.programs[id - 1] is .Some(program) {
         // An all-ASCII subject has the same character boundaries in UTF-8.
         // Check once per substitution, not once per global match.
         if start == 0 {
@@ -87,7 +192,7 @@ priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: 
             return exec_bre(program, line, start, mut pairs)
         }
     }
-    Rx.exec(id, matcher.fold, line, start, mut pairs)
+    Rx.exec(id, local_fold, line, start, mut pairs)
 }
 
 priv fn matches(mut matcher: Matcher, index: u64, line: [u8]) -> i32 needs { Rx } {
@@ -95,24 +200,70 @@ priv fn matches(mut matcher: Matcher, index: u64, line: [u8]) -> i32 needs { Rx 
     search(mut matcher, index, false, line, 0, mut pairs)
 }
 
-priv fn expand_replacement(replacement: [u8], line: [u8], pairs: [u64], mut out: std.bytes.Bytes) {
+// \l and \u override persistent \L or \U for one character, not one
+// replacement token. Empty captures leave the override pending.
+@derive(Copy)
+priv struct ReplacementCase {
+    mode: u8 = 0
+    once: u8 = 0
+}
+
+priv fn emit_replacement(bytes: [u8], utf8: bool, mut state: ReplacementCase, mut out: std.bytes.Bytes) needs { Rx } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let mode = if state.once != 0 { state.once } else { state.mode }
+        if mode == 0 {
+            out.push_bytes(bytes[at..])
+            break
+        }
+        state.once = 0
+        let upper = mode == 'U' || mode == 'u'
+        let b = bytes[at]
+        if b < 128 {
+            out.push_scalar(Rx.change_case(b.to_u32(), upper))
+        } else if utf8 && (try std.bytes.decode_utf8_at(bytes, at)) is .Ok(d) {
+            out.push_scalar(Rx.change_case(d.c, upper))
+            at += d.len
+            continue
+        } else {
+            out.push_byte(b)
+        }
+        at += 1
+    }
+}
+
+priv fn expand_replacement(matcher: Matcher, replacement: [u8], line: [u8], pairs: [u64], mut out: std.bytes.Bytes) needs { Rx } {
+    let state = ReplacementCase {}
     let at: u64 = 0
     while at < replacement.len() {
         let c = replacement[at]
         at += 1
         if c == '&' {
-            out.push_bytes(line[pairs[0]..pairs[1]])
+            emit_replacement(line[pairs[0]..pairs[1]], matcher.utf8, mut state, mut out)
         } else if c == '\\' && at < replacement.len() {
             let escaped = replacement[at]
             at += 1
-            if escaped >= '0' && escaped <= '9' {
+            if matcher.dialect is .Gnu {
+                if escaped == 'U' || escaped == 'L' || escaped == 'E' {
+                    state.mode = if escaped == 'E' { 0 } else { escaped }
+                    state.once = 0
+                    continue
+                }
+                if escaped == 'u' || escaped == 'l' {
+                    state.once = escaped
+                    continue
+                }
+            }
+            if escaped >= '0' && escaped <= '9' && !(escaped == '0' && matcher.dialect is .Bsd) {
                 let slot = 2 * (escaped - '0').to_u64()
-                out.push_bytes(line[pairs[slot]..pairs[slot + 1]])
+                emit_replacement(line[pairs[slot]..pairs[slot + 1]], matcher.utf8, mut state, mut out)
             } else {
-                out.push_byte(escaped)
+                emit_replacement(replacement[at - 1..at], matcher.utf8, mut state, mut out)
             }
         } else {
-            out.push_byte(c)
+            let begin = at - 1
+            while at < replacement.len() && replacement[at] != '&' && replacement[at] != '\\' { at += 1 }
+            emit_replacement(replacement[begin..at], matcher.utf8, mut state, mut out)
         }
     }
 }
@@ -128,7 +279,7 @@ priv fn substitute(mut matcher: Matcher, sub: Sub, line: [u8], mut out: std.byte
     let after_match = false
     loop {
         let status = search(mut matcher, sub.regex, sub.reuse_insensitive, line, start, mut pairs[..slots])
-        if status < 0 { return -1 }
+        if status < 0 { return status }
         if status == 0 { break }
         let begin = pairs[0]
         let end = pairs[1]
@@ -138,7 +289,7 @@ priv fn substitute(mut matcher: Matcher, sub: Sub, line: [u8], mut out: std.byte
             occurrence += 1
             if occurrence >= sub.occurrence {
                 out.push_bytes(line[copied..begin])
-                expand_replacement(sub.replacement, line, pairs, mut out)
+                expand_replacement(matcher, sub.replacement, line, pairs, mut out)
                 copied = end
                 changed = true
                 if !sub.global { break }
@@ -209,6 +360,79 @@ test "BRE captures span internal newlines, not backing storage" {
         let bytes = b"a\nb\nctail"
         assert substitute(mut matcher, sub, bytes[..5], mut out) == 1
         assert std.bytes.eq(out, "a\nb\na\nb\nc")
+        free_regex()
+    }
+}
+
+test "GNU replacement case spans literals, captures and empty groups, but not matches" {
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [Expression { source: "(a)?(B)" }] }
+        let .Some(matcher) = compile_dialect_regex(script, true, true, .Gnu) else { assert false; return }
+        let out = std.bytes.Bytes.new()
+        let sub = Sub { regex: 1, replacement: std.bytes.of_str(r#"x\L\u\1FOO\2\E&\U\l\2xy"#), global: true }
+        assert substitute(mut matcher, sub, "B aB", mut out) == 1
+        assert std.bytes.eq(out, "xFoobBbXY xAfoobaBbXY")
+        sub.replacement = std.bytes.of_str(r#"\u\1\2\\U\&\0"#)
+        assert substitute(mut matcher, sub, "aB", mut out) == 1
+        assert std.bytes.eq(out, "AB\\U&aB")
+        free_regex()
+    }
+}
+
+test "GNU multiline, buffer anchors and regex operators" {
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [
+            Expression { source: "^b$$", multiline: true },
+            Expression { source: "a.b", multiline: true },
+            Expression { source: "\\`b", multiline: true },
+            Expression { source: "\\D\\w\\s" },
+            Expression { source: "[[:alpha:]]+?z" },
+            Expression { source: "a{,2}z" },
+            Expression { source: "\\b" },
+        ] }
+        let .Some(matcher) = compile_dialect_regex(script, true, true, .Gnu) else { assert false; return }
+        assert matches(mut matcher, 1, "a\nb\nc") == 1
+        assert matches(mut matcher, 2, "a\nb") == 0
+        assert matches(mut matcher, 3, "a\nb") == 0
+        assert matches(mut matcher, 4, "Da ") == 1
+        assert matches(mut matcher, 4, "aa ") == 0
+        assert matches(mut matcher, 5, "z") == 1
+        assert matches(mut matcher, 6, "z") == 1
+        let out = std.bytes.Bytes.new()
+        let sub = Sub { regex: 7, replacement: std.bytes.of_str("!"), global: true }
+        assert substitute(mut matcher, sub, "ab cd.", mut out) == 1
+        assert std.bytes.eq(out, "!ab! !cd!.")
+        free_regex()
+    }
+}
+
+test "folding a reused RE does not change subsequent searches" {
+    provide { Rx } {
+        let sub = Sub { regex: 0, replacement: std.bytes.of_str("FOO"), reuse_insensitive: true }
+        let script = Script { steps: [Step { command: .Substitute(sub.clone()) }], expressions: [Expression { source: "foo" }] }
+        let .Some(matcher) = compile_regex(script, false, true) else { assert false; return }
+        let out = std.bytes.Bytes.new()
+        assert matches(mut matcher, 1, "FOO") == 0
+        assert substitute(mut matcher, sub, "FOO", mut out) == 1
+        assert matches(mut matcher, 0, "FOO") == 0
+        free_regex()
+    }
+}
+
+test "BSD uses unenhanced Darwin BREs and literal zero in replacements" {
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [Expression { source: "a\\+" }, Expression { source: "a" }] }
+        let .Some(matcher) = compile_dialect_regex(script, false, true, .Bsd) else { assert false; return }
+        if std.os.macos() {
+            assert matches(mut matcher, 1, "aaa") == 0
+            assert matches(mut matcher, 1, "a+") == 1
+        }
+        let out = std.bytes.Bytes.new()
+        let sub = Sub { regex: 0, replacement: std.bytes.of_str("\\0&"), reuse_insensitive: true }
+        assert matches(mut matcher, 2, "A") == 0
+        assert substitute(mut matcher, sub, "A", mut out) == 0
+        assert substitute(mut matcher, sub, "a", mut out) == 1
+        assert std.bytes.eq(out, "0a")
         free_regex()
     }
 }

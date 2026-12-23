@@ -13,6 +13,7 @@ typedef struct {
     regex_t re, folded;
     bool insensitive, has_folded;
 #ifdef __APPLE__
+    char word_op;
     bool backrefs;
     struct Variant *variants;
 #endif
@@ -21,6 +22,37 @@ static Expression *table;
 static size_t capacity, count;
 
 #ifdef __APPLE__
+// REG_STARTEND hides the preceding character from TRE on each global
+// match. Evaluate standalone GNU word assertions against the whole line.
+static size_t word_char(const char *p, size_t left, bool *word) {
+    wchar_t c;
+    mbstate_t state = {0};
+    size_t width = mbrtowc(&c, p, left, &state);
+    *word = width <= left && (c == '_' || iswalnum(c));
+    return width && width <= left ? width : 1;
+}
+
+static int word_assertion(char op, const char *line, size_t len, size_t start, uint64_t *pairs) {
+    bool before = false;
+    if (start) {
+        size_t prev = start - 1;
+        while (prev && start - prev < (size_t)MB_CUR_MAX && (line[prev] & 0xc0) == 0x80) --prev;
+        if (word_char(line + prev, start - prev, &before) != start - prev) before = false;
+    }
+    for (size_t pos = start;;) {
+        bool after = false;
+        size_t width = pos < len ? word_char(line + pos, len - pos, &after) : 0;
+        if ((op == 'b' && before != after) || (op == 'B' && before == after) ||
+            (op == '<' && !before && after) || (op == '>' && before && !after)) {
+            pairs[0] = pairs[1] = pos;
+            return 1;
+        }
+        if (!width) return 0;
+        pos += width;
+        before = after;
+    }
+}
+
 // Darwin TRE may discard all but the first nullable branch of an ERE
 // alternation when it merges assertions. Keep the original for tie-breaking
 // and try subsets without start/end assertions. Disabling an assertion by
@@ -186,20 +218,26 @@ bool bsed_rx_prepare(uint64_t n) {
     return true;
 }
 
-bool bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, bool allow_fold) {
+bool bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, bool allow_fold,
+                 bool bsd, bool gnu, bool multiline) {
     if (count >= capacity || !len || len == SIZE_MAX || memchr(src, 0, len)) return false;
     char *pattern = malloc(len + 1);
     if (!pattern) return false;
     memcpy(pattern, src, len);
     pattern[len] = 0;
-    // No REG_NEWLINE: LF inside pattern space is an ordinary character.
+    // LF inside pattern space is ordinary unless GNU M was requested.
     int flags = (extended ? REG_EXTENDED : 0) | (insensitive ? REG_ICASE : 0);
+    if (multiline) flags |= REG_NEWLINE;
 #ifdef REG_ENHANCED
     // Darwin otherwise takes ERE backreferences and BRE \+ etc. literally.
-    flags |= REG_ENHANCED;
+    if (!bsd) flags |= REG_ENHANCED;
+#else
+    (void)bsd;
 #endif
     Expression *expr = &table[count];
 #ifdef __APPLE__
+    if (gnu && len == 2 && pattern[0] == '\\' && strchr("bB<>", pattern[1]))
+        expr->word_op = pattern[1];
     // A bracket expression can give a false positive; either matcher works there.
     if (MB_CUR_MAX > 1 || insensitive || allow_fold) {
         for (size_t i = 0; i + 1 < len; ++i) {
@@ -211,6 +249,8 @@ bool bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, b
             }
         }
     }
+#else
+    (void)gnu;
 #endif
     int status = regcomp(&expr->re, pattern, flags);
     if (!status) {
@@ -223,8 +263,8 @@ bool bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, b
         }
     }
 #ifdef __APPLE__
-    if (!status && !add_variants(expr, pattern, len, flags)) status = REG_ESPACE;
-    if (!status && expr->has_folded && !add_variants(expr, pattern, len, flags | REG_ICASE))
+    if (!bsd && !status && !add_variants(expr, pattern, len, flags)) status = REG_ESPACE;
+    if (!bsd && !status && expr->has_folded && !add_variants(expr, pattern, len, flags | REG_ICASE))
         status = REG_ESPACE;
 #endif
     free(pattern);
@@ -251,6 +291,7 @@ int32_t bsed_rx_exec(uint64_t index, bool fold, const char *line, size_t len, ui
 #ifdef __APPLE__
     // start > 0 only continues a substitution on the same immutable line.
     if (!start && wide) clear_wide();
+    if (expr->word_op) return word_assertion(expr->word_op, line, len, start, pairs);
     bool insensitive = fold || expr->insensitive;
     Variant *variant = expr->variants;
 #endif
@@ -296,4 +337,8 @@ uint64_t bsed_rx_width(const char *src, size_t len) {
     mbstate_t state = {0};
     size_t width = mbrlen(src, len, &state);
     return width && width <= len ? width : 1;
+}
+
+uint32_t bsed_rx_change_case(uint32_t cp, bool upper) {
+    return upper ? towupper(cp) : towlower(cp);
 }

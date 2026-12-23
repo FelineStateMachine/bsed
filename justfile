@@ -11,3 +11,21 @@ test: build
     sh tests/posix.sh ./bsed
     sh tests/files.sh ./bsed
     sh tests/utf8.sh ./bsed
+    python3 tests/modes.py ./bsed
+
+# Opt-in vendor compatibility matrix (downloads pinned upstream sources).
+[positional-arguments]
+compat *args: build
+    python3 -B tests/upstream/run.py "$@"
+
+# Create a project-local sed command, without touching the system PATH.
+shim mode: build
+    #!/bin/sh
+    set -eu
+    mode={{quote(mode)}}
+    case "$mode" in gnu|bsd|posix) ;; *) echo 'use gnu, bsd or posix' >&2; exit 1;; esac
+    dir=.compat/bin/$mode
+    mkdir -p "$dir"
+    printf '%s\n' '#!/bin/sh' "export BSED_MODE=$mode" 'exec "$(dirname "$0")/../../../bsed" "$@"' > "$dir/sed"
+    chmod 755 "$dir/sed"
+    echo "$PWD/$dir/sed"

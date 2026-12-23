@@ -12,12 +12,17 @@ priv enum Source {
 priv struct Input {
     source: Source = .Closed
     next: u64 = 0
+    current: u64 = 0
     buffer: std.bytes.Bytes
     at: u64 = 0
     terminated: bool = false
     number: u64 = 0
     failed: bool = false
     utf8: bool = true
+    delimiter: u8 = '\n'
+    unbuffered: bool = false
+    quit: bool = false
+    quit_code: u8 = 0
 }
 
 priv fn new_input() -> Input {
@@ -76,6 +81,8 @@ priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
                 let fd = std.os.from_raw(raw)
                 defer { let _ = std.os.into_raw(move fd) }
                 std.sys.Fs.read_some(fd, mut input.buffer)?
+            } else if input.unbuffered {
+                std.sys.Stdio.read_in_max(mut input.buffer, 1)?
             } else {
                 std.sys.Stdio.read_in(mut input.buffer)?
             }
@@ -100,7 +107,7 @@ priv fn read_line(mut input: Input, files: Vec<str>, mut data: std.bytes.Bytes) 
     input.terminated = false
     while input.at < input.buffer.len() || refill(mut input, files, !data.is_empty()) {
         let bytes = input.buffer.view_of()
-        let end = std.bytes.find_byte(bytes, input.at, bytes.len(), '\n')
+        let end = std.bytes.find_byte(bytes, input.at, bytes.len(), input.delimiter)
         data.push_bytes(bytes[input.at..end])
         input.at = end
         if end < bytes.len() {
@@ -110,6 +117,7 @@ priv fn read_line(mut input: Input, files: Vec<str>, mut data: std.bytes.Bytes) 
         }
     }
     if !input.terminated && data.is_empty() { return false }
+    input.current = input.next
     input.number += 1
     true
 }

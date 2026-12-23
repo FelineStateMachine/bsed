@@ -24,24 +24,59 @@ priv fn decimal(text: str, mut at: u64) -> u64 fails { std.Malformed } {
     n
 }
 
-priv fn record_re(mut expressions: Vec<Expression>, move source: str, insensitive: bool) -> u64 fails { std.Malformed } {
+priv fn record_re(mut expressions: Vec<Expression>, move source: str, insensitive: bool, multiline: bool) -> u64 fails { std.Malformed } {
     if source.is_empty() {
-        if insensitive { fail std.Malformed { at: 0 } }
+        if insensitive || multiline { fail std.Malformed { at: 0 } }
         return 0
     }
-    expressions.push(Expression { source, insensitive })
+    expressions.push(Expression { source, insensitive, multiline })
     expressions.len()
 }
 
-priv fn parse_address(text: str, mut at: u64, mut expressions: Vec<Expression>) -> Address fails { std.Malformed } {
+// GNU accepts an omitted stride or relative count as zero.
+priv fn address_count(text: str, mut at: u64) -> u64 fails { std.Malformed } {
+    blanks(text, mut at)
+    if at == text.len() || !digit(text.byte(at)) { return 0 }
+    decimal(text, mut at)?
+}
+
+priv fn parse_address(text: str, mut at: u64, mut expressions: Vec<Expression>, utf8: bool, dialect: Dialect, second: bool) -> Address fails { std.Malformed } {
     if at == text.len() { return .All }
     if take_byte(text, mut at, '$') { return .Last }
-    if digit(text.byte(at)) { return .Number(decimal(text, mut at)?) }
+    if digit(text.byte(at)) {
+        let n = decimal(text, mut at)?
+        if dialect is .Gnu {
+            blanks(text, mut at)
+            if take_byte(text, mut at, '~') {
+                let stride = address_count(text, mut at)?
+                if stride != 0 { return .Step(n, stride) }
+            }
+        }
+        return .Number(n)
+    }
+    if second && !(dialect is .Posix) && take_byte(text, mut at, '+') {
+        return .Plus(address_count(text, mut at)?)
+    }
+    if second && dialect is .Gnu && take_byte(text, mut at, '~') {
+        return .Multiple(address_count(text, mut at)?)
+    }
     if text.byte(at) != '/' && !take_byte(text, mut at, '\\') { return .All }
-    let sep = delimiter(text, mut at)?
-    let source = field(text, mut at, sep, .Pattern)?
-    let insensitive = take_byte(text, mut at, 'I')
-    .Regex(record_re(mut expressions, move source, insensitive)?)
+    let sep = delimiter(text, mut at, utf8, dialect)?
+    let source = field(text, mut at, sep, .Pattern, utf8, dialect)?
+    let insensitive = false
+    let multiline = false
+    loop {
+        if dialect is .Gnu { blanks(text, mut at) }
+        if take_byte(text, mut at, 'I') {
+            insensitive = true
+        } else if dialect is .Gnu && take_byte(text, mut at, 'M') {
+            multiline = true
+        } else {
+            break
+        }
+        if !(dialect is .Gnu) { break }
+    }
+    .Regex(record_re(mut expressions, move source, insensitive, multiline)?)
 }
 
 // File arguments consume the remainder of the line, including semicolons.
@@ -53,13 +88,14 @@ priv fn file_arg(text: str, mut at: u64) -> str fails { std.Malformed } {
     text[start..at].clone()
 }
 
-priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, utf8: bool) -> Command fails { std.Malformed } {
-    let sep = delimiter(text, mut at)?
-    let source = field(text, mut at, sep, .Pattern)?
-    let replacement = script_bytes(field(text, mut at, sep, .Replacement)?, utf8)
+priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, utf8: bool, dialect: Dialect) -> Command fails { std.Malformed } {
+    let sep = delimiter(text, mut at, utf8, dialect)?
+    let source = field(text, mut at, sep, .Pattern, utf8, dialect)?
+    let replacement = field_bytes(text, mut at, sep, .Replacement, utf8, dialect)?
     let sub = Sub { regex: 0, replacement }
     let numbered = false
     let insensitive = false
+    let multiline = false
     loop {
         blanks(text, mut at)
         if at == text.len() { break }
@@ -67,10 +103,12 @@ priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, u
             if sub.global { fail std.Malformed { at } }
             sub.global = true
         } else if take_byte(text, mut at, 'p') {
-            if sub.print { fail std.Malformed { at } }
+            if sub.print && !(dialect is .Bsd) { fail std.Malformed { at } }
             sub.print = true
         } else if take_byte(text, mut at, 'i') || take_byte(text, mut at, 'I') {
             insensitive = true
+        } else if dialect is .Gnu && (take_byte(text, mut at, 'm') || take_byte(text, mut at, 'M')) {
+            multiline = true
         } else if take_byte(text, mut at, 'w') {
             sub.write = file_arg(text, mut at)?
             break
@@ -83,13 +121,19 @@ priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, u
             break
         }
     }
-    sub.reuse_insensitive = source.is_empty() && insensitive
-    sub.regex = record_re(mut expressions, move source, insensitive && !sub.reuse_insensitive)?
+    if dialect is .Bsd && numbered && sub.global { fail std.Malformed { at } }
+    sub.reuse_insensitive = source.is_empty() && insensitive && !(dialect is .Gnu)
+    sub.regex = record_re(mut expressions, move source, insensitive && !sub.reuse_insensitive, multiline)?
     .Substitute(sub)
 }
 
-priv fn label_arg(text: str, mut at: u64) -> str {
+priv fn label_arg(text: str, mut at: u64, dialect: Dialect) -> str {
     blanks(text, mut at)
+    if dialect is .Bsd {
+        let start = at
+        at = text.find_from("\n", at) ?? text.len()
+        return text[start..at].clone()
+    }
     let start = at
     while at < text.len() {
         let b = text.byte(at)
@@ -105,6 +149,11 @@ priv struct Jump {
 }
 
 priv fn parse_script(text: str, utf8: bool) -> Script fails { std.Malformed } {
+    parse_dialect(text, utf8, .Posix)?
+}
+
+priv fn parse_dialect(text: str, utf8: bool, dialect: Dialect) -> Script fails { std.Malformed } {
+    let gnu = dialect is .Gnu
     let expressions: Vec<Expression> = []
     let steps: Vec<Step> = []
     let groups: Vec<u64> = []
@@ -115,14 +164,12 @@ priv fn parse_script(text: str, utf8: bool) -> Script fails { std.Malformed } {
         blanks(text, mut at)
         if at == text.len() { break }
         if take_byte(text, mut at, ';') || take_byte(text, mut at, '\n') { continue }
-        let first = parse_address(text, mut at, mut expressions)?
-        // Zero can end a range on its first line, but cannot start one.
-        if first is .Number(0) { fail std.Malformed { at } }
+        let first = parse_address(text, mut at, mut expressions, utf8, dialect, false)?
         blanks(text, mut at)
         let second: Address = .All
         if take_byte(text, mut at, ',') {
             blanks(text, mut at)
-            second = parse_address(text, mut at, mut expressions)?
+            second = parse_address(text, mut at, mut expressions, utf8, dialect, true)?
             if first is .All || second is .All { fail std.Malformed { at } }
             blanks(text, mut at)
         }
@@ -131,12 +178,19 @@ priv fn parse_script(text: str, utf8: bool) -> Script fails { std.Malformed } {
         if at == text.len() { fail std.Malformed { at } }
         let op = text.byte(at)
         at += 1
+        let before_first = gnu && first is .Number(0) && second is .All && op == 'r' && !invert
+        if first is .Number(0) && !(dialect is .Bsd) && !(gnu && second is .Regex(_)) && !before_first {
+            fail std.Malformed { at }
+        }
+        if before_first { first = .Number(1) }
         if (op == ':' || op == '#' || op == '}') && !(first is .All) { fail std.Malformed { at } }
         if op == '#' {
             at = text.find_from("\n", at) ?? text.len()
             continue
         }
-        if !(second is .All) && (op == 'q' || op == 'a' || op == 'i' || op == 'r' || op == '=') {
+        if !gnu && (op == 'Q' || op == 'T' || op == 'z' || op == 'F' || op == 'R' || op == 'W') { fail std.Malformed { at } }
+        let single = op == 'q' || op == 'Q' || (!gnu && (op == 'a' || op == 'i' || op == 'r' || op == '='))
+        if !(second is .All) && single {
             fail std.Malformed { at }
         }
         let pc = steps.len()
@@ -152,41 +206,45 @@ priv fn parse_script(text: str, utf8: bool) -> Script fails { std.Malformed } {
                 'D' => .FirstDelete,
                 'n' => .Next,
                 'N' => .NextAppend,
-                'q' => .Quit,
+                'q' | 'Q' => {
+                    let code: u8 = if gnu { (address_count(text, mut at)? % 256).to_u8() } else { 0 }
+                    if op == 'q' { .Quit(code) } else { .QuietQuit(code) }
+                },
+                'F' => .FileName,
+                'z' => .Clear,
                 'h' => .Hold,
                 'H' => .HoldAppend,
                 'g' => .Get,
                 'G' => .GetAppend,
                 'x' => .Exchange,
                 '=' => .LineNumber,
-                'l' => .List,
-                's' => substitution(text, mut at, mut expressions, utf8)?,
-                'y' => translation(text, mut at)?,
-                'r' => .Read(file_arg(text, mut at)?),
-                'w' => .Write(file_arg(text, mut at)?),
-                'a' | 'i' | 'c' => {
+                'l' => {
                     blanks(text, mut at)
-                    if take_byte(text, mut at, '\\') {
-                        if !take_byte(text, mut at, '\n') { fail std.Malformed { at } }
-                    } else if at == text.len() || text.byte(at) == '\n' {
-                        fail std.Malformed { at }
-                    }
-                    let payload = script_bytes(field(text, mut at, "", .Text)?, utf8)
-                    if op == 'a' { .Append(payload) } else if op == 'i' { .Insert(payload) } else { .Change(payload) }
+                    if gnu && at < text.len() && digit(text.byte(at)) {
+                        .List(.Some(decimal(text, mut at)?))
+                    } else { .List(.None) }
                 },
+                's' => substitution(text, mut at, mut expressions, utf8, dialect)?,
+                'y' => translation(text, mut at, utf8, dialect)?,
+                'r' if before_first => .ReadFirst(file_arg(text, mut at)?),
+                'r' => .Read(file_arg(text, mut at)?),
+                'R' => .ReadLine(file_arg(text, mut at)?),
+                'W' => .WriteFirst(file_arg(text, mut at)?),
+                'w' => .Write(file_arg(text, mut at)?),
+                'a' | 'i' | 'c' => text_command(text, mut at, op, utf8, dialect)?,
                 '{' => {
                     groups.push(pc)
                     .Group(0)
                 },
                 ':' => {
-                    let label = label_arg(text, mut at)
-                    if label.is_empty() || labels.contains(label) { fail std.Malformed { at } }
+                    let label = label_arg(text, mut at, dialect)
+                    if label.is_empty() || (!gnu && labels.contains(label)) { fail std.Malformed { at } }
                     labels.insert(move label, pc)
                     .Label
                 },
-                'b' | 't' => {
-                    jumps.push(Jump { pc, label: label_arg(text, mut at) })
-                    if op == 'b' { .Branch(0) } else { .Test(0) }
+                'b' | 't' | 'T' => {
+                    jumps.push(Jump { pc, label: label_arg(text, mut at, dialect) })
+                    if op == 'b' { .Branch(0) } else if op == 'T' { .TestNot(0) } else { .Test(0) }
                 },
                 _ => fail std.Malformed { at },
             }
@@ -196,6 +254,7 @@ priv fn parse_script(text: str, utf8: bool) -> Script fails { std.Malformed } {
         blanks(text, mut at)
         if at < text.len() {
             let b = text.byte(at)
+            if dialect is .Bsd && (b == '}' || b == '#') { fail std.Malformed { at } }
             if b != ';' && b != '\n' && b != '}' && b != '#' { fail std.Malformed { at } }
         }
     }
@@ -209,6 +268,8 @@ priv fn parse_script(text: str, utf8: bool) -> Script fails { std.Malformed } {
         }
         if steps[jump.pc].command is .Branch(_) {
             steps[jump.pc].command = .Branch(target)
+        } else if steps[jump.pc].command is .TestNot(_) {
+            steps[jump.pc].command = .TestNot(target)
         } else {
             steps[jump.pc].command = .Test(target)
         }
@@ -326,4 +387,56 @@ test "negation allows comments and branch labels without addresses" {
     assert parse("1!# comment") is .None
     assert parse("1!:ok") is .None
     assert parse("{p;!}") is .None
+}
+
+test "GNU zero and stride addresses, including relative and zero range ends" {
+    let script = parse_dialect("0,/end/p;0~2, +0d;1 ~ 3, ~4p;2~0,3~p;/a/,+ 2p;3,~0p", true, .Gnu)?
+    assert script.steps[0].first is .Number(0) && script.steps[0].second is .Regex(1)
+    assert script.steps[1].first is .Step(0, 2) && script.steps[1].second is .Plus(0)
+    assert script.steps[2].first is .Step(1, 3) && script.steps[2].second is .Multiple(4)
+    assert script.steps[3].first is .Number(2) && script.steps[3].second is .Number(3)
+    assert script.steps[4].second is .Plus(2)
+    assert script.steps[5].second is .Multiple(0)
+}
+
+test "GNU extension commands resolve labels, bare T and group skips" {
+    let script = parse_dialect("1,3{T done;z;F;};:done;T;Q;1,2=;1,2a text", true, .Gnu)?
+    assert script.steps[0].command is .Group(4)
+    assert script.steps[1].command is .TestNot(4)
+    assert script.steps[2].command is .Clear
+    assert script.steps[3].command is .FileName
+    assert script.steps[5].command is .TestNot(9)
+    assert script.steps[6].command is .QuietQuit(0)
+    assert script.steps[7].command is .LineNumber
+    assert script.steps[8].command is .Append(_)
+}
+
+test "GNU RE flags apply to new expressions only" {
+    let script = parse_dialect("/a/ M I s/b/c/im;s//x/", true, .Gnu)?
+    assert script.expressions[0].multiline && script.expressions[0].insensitive
+    assert script.expressions[1].multiline && script.expressions[1].insensitive
+    for text in ["0p", "0,2p", "0,+2p", "+2p", "~2p", "1,2Q", "1,2q", "T missing",
+                 "s//x/i", "s//x/M", "//Ip", "//Mp", "s§a§b§", "1~18446744073709551616p"] {
+        let parsed: Option<Script> = try parse_dialect(text, true, .Gnu)
+        assert parsed is .None
+    }
+}
+
+test "BSD accepts relative ends, zero and labels through semicolons but not GNU syntax" {
+    let script = parse_dialect("0p;1,+2p;b x;y\n:x;y\ns//\\0/i", true, .Bsd)?
+    assert script.steps[0].first is .Number(0)
+    assert script.steps[1].second is .Plus(2)
+    assert script.steps[2].command is .Branch(3)
+    let .Substitute(sub) = script.steps[4].command else { assert false; return }
+    assert sub.reuse_insensitive && std.bytes.eq(sub.replacement, "0")
+    for text in ["1,~2p", "1~2p", "z", "F", "Q", "T", "/x/Mp", "s/a/b/m"] {
+        assert parse(text) is .None
+        let parsed: Option<Script> = try parse_dialect(text, true, .Bsd)
+        assert parsed is .None
+    }
+    for text in ["a text", "a\\text", "s/a/b/2g", "{p}", "p#comment"] {
+        let parsed: Option<Script> = try parse_dialect(text, true, .Bsd)
+        assert parsed is .None
+    }
+    assert parse("1,+2p") is .None
 }

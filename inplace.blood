@@ -1,0 +1,65 @@
+namespace bsed
+
+priv extern service InPlace {
+    fn start(path: [u8], backup: [u8]) -> i32 fails { std.os.Errno } = "bsed_inplace_start"
+    fn take_input() -> i32 = "bsed_inplace_take_input"
+    fn finish(commit: bool) -> i32 fails { std.os.Errno } = "bsed_inplace_finish"
+}
+
+// GNU templates interpolate the whole operand, including directory components.
+// A lone star is GNU's no-backup sentinel. Bound repeated expansions before
+// they can allocate more than the longest system pathname on Linux or macOS.
+priv fn backup_name(path: [u8], suffix: [u8], gnu: bool) -> Option<std.bytes.Bytes> {
+    let result = std.bytes.Bytes.new()
+    if suffix.len() == 0 || (gnu && std.bytes.eq(suffix, "*")) { return .Some(result) }
+    if !gnu || suffix.find_byte(0, suffix.len(), '*') == suffix.len() {
+        result.push_bytes(path)
+        result.push_bytes(suffix)
+    } else {
+        for c in suffix {
+            if c == '*' { result.push_bytes(path) } else { result.push_byte(c) }
+            if result.len() >= 4096 { return .None }
+        }
+    }
+    .Some(result)
+}
+
+// On success take_input transfers the validated read fd to Input. The
+// returned output fd is borrowed until finish_inplace (including on error).
+priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> i32
+    needs { std.sys.Stdio, std.os.Libc, InPlace } {
+    let name = os_path(path, utf8)
+    let extension = os_path(suffix, utf8)
+    let .Some(backup) = backup_name(name.view_of(), extension.view_of(), gnu) else {
+        std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: backup name too long")
+        return -1
+    }
+    try { InPlace.start(name.view_of(), backup)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: cannot edit in place: ${err.message()}")
+            -1
+        },
+    }
+}
+
+priv fn finish_inplace(commit: bool) -> bool needs { std.sys.Stdio, std.os.Libc, InPlace } {
+    try {
+        let _ = InPlace.finish(commit)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bsed: finishing in-place edit: ${err.message()}")
+            false
+        },
+    }
+}
+
+test "in-place backup templates interpolate operand bytes only in GNU mode" {
+    let .Some(template) = backup_name("d/f", "*-*", true) else { assert false; return }
+    assert std.bytes.eq(template, "d/f-d/f")
+    let .Some(literal) = backup_name("d/f", "*", false) else { assert false; return }
+    assert std.bytes.eq(literal, "d/f*")
+    let .Some(none) = backup_name("d/f", "*", true) else { assert false; return }
+    assert none.is_empty()
+    assert backup_name(std.bytes.Bytes.zeroed(2048), "**", true) is .None
+}
