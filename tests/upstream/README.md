@@ -1,12 +1,102 @@
-# Compatibility runner
+# Upstream compatibility matrix
 
-`just test` stays offline. `just compat` downloads SHA-256-pinned sources
-and executes upstream test scripts and temporary builds as the current
-user. These are **not sandboxed**: GNU-mode test programs can run shell
-commands via `e` or `s///e`. The full matrix targets macOS with
-Python 3.10+, Xcode command-line tools, make, Perl, m4, Bash, tar, curl and
-standard system utilities. No Rust, ATF, package installation or persistent
-PATH change is required.
+On macOS arm64 (Blood 0.0.19), `bsed` passes **62 of 64** runnable GNU sed 4.10
+Automake scripts (failing only GNU branding and contact-email checks), **513 of
+515** GNU-passing uutils cases (differing only on intentional symlink safety),
+**2,000 of 2,000** command comparisons each against GNU and macOS, and **1,175
+of 1,200** GNU ERE substitutions (24 mismatches and 1 GNU reference timeout).
+Complex stress programs—GNU's binary and `dc` calculators, Hanoi, Mandelbrot,
+math, HTTP redaction, Sierpiński, and the Bach prelude output digest—all pass.
+
+> **Opt-in network downloads and unsandboxed execution.** Unlike `just test`,
+> `just compat` downloads SHA-256-pinned upstream archives and executes their
+> build and test scripts as your current user. Runs are **not sandboxed**, and
+> GNU-mode test programs can execute shell commands via `e` or `s///e`. A
+> checksum mismatch is not recorded as a test failure; discard any damaged
+> cache and re-run.
+
+## How well does bsed match upstream suites?
+
+The table below reports a full `just compat --uutils-control` run on macOS
+arm64 with Blood 0.0.19 using the default seeds and sample sizes. The
+`First run` column records passes at `7b1ee0f`; because the uutils adapter has
+since gained 59 previously skipped cases, its pass increase from 394 to 513
+reflects wider adapter coverage as well as editor changes.
+
+| Corpus | First run (`7b1ee0f`) | Pass | Fail | Skip | Timeout |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GNU 4.10 control | 64 | 64 | 0 | 11 | 0 |
+| GNU 4.10 on `bsed` | 32 | 62 | 2 | 11 | 0 |
+| ↳ inherited BSD sections | 88 | 88 | 0 | 0 | 0 |
+| BusyBox | 93 | 93 | 3 | 0 | 0 |
+| Toybox | 105 | 106 | 5 | 0 | 0 |
+| FreeBSD | 160 | 162 | 9 | 1 | 0 |
+| NetBSD | 7 | 7 | 2 | 0 | 0 |
+| OpenBSD targets | 7 | 9 | 5 | 0 | 0 |
+| uutils adaptation, GNU 4.10 control | — | 515 | 97 | 18 | 0 |
+| uutils adaptation, `bsed` | 394 | 513 | 99 | 18 | 0 |
+| GNU command differential | 2,000 | 2,000 | 0 | 0 | 0 |
+| macOS command differential | 2,000 | 2,000 | 0 | 0 | 0 |
+| GNU ERE differential | 1,175 | 1,175 | 24 | 0 | 1 (reference) |
+
+### Interpreting failures and dialect differences
+
+Do not read these counts as a POSIX conformance score. Upstream corpora overlap
+and count different units—a single differing diagnostic can fail an entire
+Automake script containing many passing assertions—and vendor `sed` dialects
+disagree with one another. Each test follows its source's own assertions (not
+all upstream tests check stderr or exit codes), so a failure is evidence of a
+behavioral difference rather than automatically a POSIX violation.
+
+**GNU 4.10.** Both failures on `bsed` are intentional branding checks:
+`help-version.sh` expects the GNU version string and `help.sh` expects GNU's
+contact email, while `bsed` identifies itself. The GNU 4.10 control skipped the
+same 11 scripts; skipped scripts never count as passes. All 88 inherited BSD
+sections inside `bsd-wrapper.sh` pass and are a breakdown of the 75 GNU
+scripts, **not** additive to them.
+
+**uutils adaptation.** Of the 515 cases passing on the GNU 4.10 control, `bsed` passes 513.
+Both extra failures expect `-i` to replace a symlink when not following it.
+`bsed` refuses that operation by default; pass `--follow-symlinks` to edit the
+target instead (see [README.md](../../README.md)). Both editors failed 97 other
+assertions and skipped 18; a shared failure means neither satisfied the
+upstream assertion, not necessarily that stdout, stderr, and exit status were
+identical. Inspect both JSON reports for per-case reasons.
+
+**BusyBox, Toybox, and BSD suites.** BusyBox and Toybox encode expectations
+that differ from GNU 4.10, including range starts skipped by `d` or `N`,
+`s///x`, and `-z` append terminators. FreeBSD, NetBSD, and OpenBSD test
+non-Apple BSD dialects and in-place syntax—for example, OpenBSD's bare `-i` is
+**not** the macOS syntax.
+
+**Differential suites.** The 4,000 command cases exercise a bounded common
+grammar without arbitrary file writes, shell commands, or unbounded branches.
+The separate 1,200-case ERE suite still surfaces real output differences,
+especially on repeated nullable alternatives with anchors. GNU 4.10 timed out
+on `s/(b{0,2}b*|^(a|b)?$)+/[&]/g`; this is recorded as a reference timeout, not
+a candidate pass.
+
+## What does each suite run?
+
+Pass `--only` with one or more suite names from the table below to run a subset
+of the matrix.
+
+| `--only` | What runs |
+| --- | --- |
+| `gnu` | Builds GNU sed 4.10 and runs 75 selected Automake scripts as a control, then swaps in the candidate editor and repeats. Two `init.cfg` helper invocations that normalize test logs continue using the control. Per-script deadlines cover descendants; logs live under `control/` and `gnu/`. `gnu-bsd` breaks `bsd-wrapper.sh` into 88 sections; **do not add them** to the 75. |
+| `small` | Runs BusyBox `sed.tests` and Toybox `sed.test`, including `toyonly` and the 1 MiB benchmark. The Bash adapter substitutes Python's timer and SHA-1 for benchmark tooling. |
+| `atf` | Runs FreeBSD ATF, TAP legacy, `multi`, and `race` cases alongside NetBSD `t_sed.sh` via a minimal shell compatibility layer. FreeBSD's `bracket_y` tests `echo` rather than the editor and is marked skipped. System dictionary availability can affect results. |
+| `openbsd` | Runs all 14 regress targets, including Sierpiński, Hanoi, and math. The adapter uses numbered files to avoid case-insensitive filename collisions. `sedtest` and `substitute` report nested counts. OpenBSD's bare `-i` is **not** macOS syntax. |
+| `uutils` | Replays Unix cases via a restricted parser for Rust literals, setup, command chains, and assertions, plus a GNU-generated HTTP fixture check. This is not a Cargo run: Rust-only setup, unsupported assertions, branding, and unsafe paths are skipped with explicit reasons. |
+| `differential`, `macos` | Runs the same 2,000 seeded, bounded command sequences per reference, comparing stdout bytes and exit success against GNU 4.10 or `/usr/bin/sed` on Darwin. Excludes arbitrary file writes, shell commands, and unbounded branches. Inspired by the uutils fuzzer, not its Rust fuzz target. |
+| `ere` | Runs 1,200 additional seeded GNU ERE substitutions over all 31 binary-alphabet strings of length 0–4. Reference timeouts are tagged separately in case details. |
+
+## How do I run the matrix?
+
+The full matrix targets macOS with Python 3.10+, Xcode command-line tools,
+`make`, Perl, `m4`, Bash, `tar`, `curl`, and standard system utilities. No
+Rust, ATF, package installation, or persistent `PATH` changes are required.
+Run commands from the repository root:
 
 ```sh
 just compat
@@ -16,86 +106,33 @@ just compat --only differential macos --cases 500 --strict
 python3 -B tests/upstream/run.py --editor /usr/bin/sed --mode native --only macos
 ```
 
-The runner prints its unique report directory under `.compat/results/`.
-Use `--cache DIR` and `--reports DIR` for alternative locations. From a
-warm `.compat/cache/` downloads aren't needed, but the GNU reference is
-rebuilt in a fresh temporary directory. A failed checksum is not a test
-failure: discard the damaged cache and re-run. Each adapter produces a
-JSON array with suite, name, status and optional detail. `summary.json`
-counts outcomes separately. By default a completed matrix exits zero even
-if tests fail. `--strict` makes failures, errors and timeouts nonzero;
-runner infrastructure failures always exit nonzero.
+### Dialect modes, cache, and reports
 
-`--uutils-control` replays the same adapted cases against the pinned GNU
-binary with fresh fixtures. The candidate's `uutils.json` includes the
-control status for each case. Full control details go in
-`uutils-control/uutils.json`, not the candidate totals. A shared failure
-means that neither met the upstream assertion, not necessarily that stdout,
-stderr and exit status were identical.
+**Dialect selection.** Default `auto` mode selects GNU mode for `gnu`, `small`,
+`uutils`, `differential`, and `ere`, and macOS BSD mode for `atf`, `openbsd`,
+and `macos`. Pass `--mode posix`, `--mode gnu`, or `--mode bsd` to force one
+dialect, or `--mode native` to invoke an executable directly without setting
+`BSED_MODE`. The runner exposes the candidate through a temporary command named
+`sed` while leaving system utilities available for harness work.
 
-Auto mode uses GNU mode for GNU, BusyBox, Toybox, uutils and GNU
-comparisons, and macOS BSD mode for all BSDs and macOS comparisons. Use
-`--mode posix|gnu|bsd` to force one dialect, or `--mode native` to run
-an executable without setting `BSED_MODE`. The subject is invoked through
-a temporary command named `sed`; other programs remain available for
-harness work. Each test follows its source's assertions: not all upstream
-tests check stderr or exit codes. A failure is evidence of a difference,
-not automatically a POSIX violation.
+**Cache and rebuilds.** Downloaded archives are cached under `.compat/cache/`
+(override with `--cache DIR`). A warm cache avoids network downloads, though
+the GNU 4.10 reference is still rebuilt in a fresh temporary directory on each
+run.
 
-| `--only` | What runs |
-| --- | --- |
-| `gnu` | Build GNU sed 4.10 and run the 75 selected Automake scripts as a control. Swap the editor and repeat. Two `init.cfg` helper invocations for normalizing test logs keep using the control. Per-script deadlines include descendants. See `control/` and `gnu/` logs. `gnu-bsd` breaks down `bsd-wrapper.sh` into 88 sections; **do not add them** to the 75. |
-| `small` | BusyBox `sed.tests` and Toybox `sed.test`, including toyonly and the 1 MiB benchmark. Bash adapter substitutes Python's timer and SHA-1 for benchmark tooling. |
-| `atf` | FreeBSD ATF, TAP legacy, multi and race cases and NetBSD `t_sed.sh`, with a minimal shell compatibility layer. FreeBSD `bracket_y` checks `echo` rather than the editor and is marked skipped. Dictionary availability can affect results. |
-| `openbsd` | All 14 regress targets, including Sierpiński, Hanoi and math. The adapter uses numbered files to avoid case collisions. `sedtest` and `substitute` report nested counts. OpenBSD's bare `-i` is **not** the macOS syntax. |
-| `uutils` | Replay Unix cases using a restricted parser for Rust literals, setup, command chains and assertions, plus a GNU-generated HTTP fixture check. Includes Hanoi, math, Mandelbrot and Bach. Not a Cargo run: Rust-only setup, unsupported assertions, branding and unsafe paths are skipped with reasons. |
-| `differential`, `macos` | Same 2,000 seeded, bounded command sequences per reference, comparing stdout bytes and success with GNU or `/usr/bin/sed` on Darwin. No arbitrary file writes, shell commands or unbounded branches. Inspired by the uutils fuzzer, not its Rust fuzz target. |
-| `ere` | 1,200 additional seeded GNU ERE substitutions on all 31 binary-alphabet strings of length 0–4. Reference timeouts are identified separately in case details. |
+**Paired uutils control.** `--uutils-control` replays the adapted uutils cases
+against the pinned GNU 4.10 binary with fresh fixtures. Each entry in the
+candidate's `uutils.json` includes its paired control status, while full
+control details are written separately to `uutils-control/uutils.json` rather
+than mixed into candidate totals.
 
-The corpora overlap and count different things. In particular, an Automake
-script can fail because of a single diagnostic among many successful
-assertions, and the BSD projects do not all implement Apple's dialect.
+**Reports and exit status.** Each run prints its unique report directory under
+`.compat/results/` (override with `--reports DIR`). Each adapter writes a JSON
+array containing `suite`, `name`, `status`, and optional `detail`;
+`summary.json` totals outcomes per suite. By default, a completed matrix exits
+`0` even when upstream tests fail. Pass `--strict` to exit nonzero on any
+failure, error, or timeout; runner infrastructure failures always exit nonzero.
 
-## Dual-mode results (macOS arm64, Blood 0.0.19)
-
-`just compat --uutils-control` with the default seeds and sample sizes.
-The first-run column records passes at `7b1ee0f`; the uutils adapter has
-since gained coverage, so its pass increase is not all editor changes.
-
-| Corpus | First run | Pass | Fail | Skip | Timeout |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| GNU 4.10 control | 64 | 64 | 0 | 11 | 0 |
-| GNU 4.10 on bsed | 32 | 62 | 2 | 11 | 0 |
-| ↳ inherited BSD sections | 88 | 88 | 0 | 0 | 0 |
-| BusyBox | 93 | 93 | 3 | 0 | 0 |
-| Toybox | 105 | 106 | 5 | 0 | 0 |
-| FreeBSD | 160 | 162 | 9 | 1 | 0 |
-| NetBSD | 7 | 7 | 2 | 0 | 0 |
-| OpenBSD targets | 7 | 9 | 5 | 0 | 0 |
-| uutils adaptation, GNU 4.10 control | — | 515 | 97 | 18 | 0 |
-| uutils adaptation, bsed | 394 | 513 | 99 | 18 | 0 |
-| GNU command differential | 2,000 | 2,000 | 0 | 0 | 0 |
-| macOS command differential | 2,000 | 2,000 | 0 | 0 | 0 |
-| GNU ERE differential | 1,175 | 1,175 | 24 | 0 | 1 (reference) |
-
-- The two failing GNU scripts are `help-version.sh` (GNU version string)
-  and `help.sh` (GNU contact email). bsed deliberately identifies itself.
-  The control skipped the same 11 scripts; no skipped script counts as a pass.
-- The uutils replay now exercises 59 previously skipped cases. Of the 515
-  cases passing on GNU, bsed passed 513. Both additional failures expect
-  `-i` to replace a symlink when not following it. bsed refuses that operation;
-  `--follow-symlinks` edits the target instead. Both editors failed 97 other
-  assertions and skipped 18. See the two JSON reports for exact reasons.
-- BusyBox and Toybox include expectations that differ from GNU 4.10, such as
-  range starts skipped by `d` or `N`, `s///x` and `-z` append terminators.
-  BSD suites also exercise non-Apple dialects and in-place syntax. Do not
-  interpret the counts as a POSIX conformance score.
-- The 4,000 command cases exercise a bounded common grammar. The separate ERE
-  run still finds real output differences, particularly repeated, nullable
-  alternatives with anchors. GNU timed out on
-  `s/(b{0,2}b*|^(a|b)?$)+/[&]/g`; this is not a candidate pass.
-- The GNU binary and dc calculators, Hanoi, Mandelbrot, math, HTTP redaction,
-  Sierpiński and the Bach prelude output digest passed.
-
-See [the adversarial review notes](REVIEW.md) for the original findings,
-reproductions and decisions about conflicting semantics.
+See [run.py](run.py) for the harness implementation, [README.md](../../README.md)
+for dialect options and safety rules, and [PERFORMANCE.md](../../PERFORMANCE.md)
+for release throughput and allocation results.

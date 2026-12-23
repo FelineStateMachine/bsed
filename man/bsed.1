@@ -1,0 +1,964 @@
+.Dd December 22, 2026
+.Dt BSED 1
+.Os
+.Sh NAME
+.Nm bsed
+.Nd streaming text editor
+.Sh SYNOPSIS
+.Nm
+.Op Fl Fl mode Ns = Ns Ar mode
+.Op Fl Fl check | Fl Fl explain
+.Op Ar options
+.Op Fl -
+.Ar script
+.Op Ar file ...
+.Nm
+.Op Fl Fl mode Ns = Ns Ar mode
+.Op Fl Fl check | Fl Fl explain
+.Op Ar options
+.Po Fl e Ar script | Fl f Ar script_file Pc ...
+.Op Fl -
+.Op Ar file ...
+.Nm
+.Op Fl Fl mode Ns = Ns Ar mode
+.Fl Fl help | Fl Fl version
+.Sh DESCRIPTION
+.Nm
+reads text one record at a time, applies a
+.Xr sed 1
+script to each record, and writes the result to standard output.
+It executes scripts natively without invoking another
+.Xr sed 1 ,
+and streams input on demand rather than waiting for end of file unless an
+address or command requires lookahead.
+.Pp
+With no
+.Ar file
+operands, or for an operand named
+.Ql - ,
+input is read from standard input.
+Multiple operands form a single stream that shares line numbers, address
+ranges, the hold space, and the last regular expression unless per-file
+separation is enabled with
+.Fl s
+or
+.Fl i .
+.Pp
+Each invocation runs in exactly one dialect:
+.Ql posix
+(the default),
+.Ql gnu ,
+or
+.Ql bsd
+(macOS).
+To choose a dialect, pass
+.Fl Fl mode Ns = Ns Ar mode
+as the very first argument, or set
+.Ev BSED_MODE .
+The flag overrides the environment.
+See
+.Sx MODES
+for what each dialect adds and changes.
+.Pp
+Before running a script against real data, you can validate it with
+.Fl Fl check
+or inspect its normalized structure with
+.Fl Fl explain .
+Both parse the script, enforce
+.Fl Fl sandbox
+when requested, and compile regular expressions without executing commands,
+reading input operands, opening
+.Cm r ,
+.Cm R ,
+.Cm w ,
+or
+.Cm W
+paths, or modifying files.
+Both still read script files given via
+.Fl f
+(including
+.Fl f Ar - )
+and still require at least one input operand when
+.Fl i
+is used.
+They are mutually exclusive with each other and with GNU
+.Fl Fl debug .
+Compile-time inspection cannot predict runtime errors such as an unreadable
+input file or an empty regular expression with no previous match.
+The listing printed by
+.Fl Fl explain
+is for human reading, not for re-execution.
+.Sh OPTIONS
+.Ss Common options
+Available in all modes:
+.Bl -tag -width Ds
+.It Fl Fl mode Ns = Ns Ar mode
+Select
+.Ql posix ,
+.Ql gnu ,
+or
+.Ql bsd .
+Must be the first argument when present.
+Overrides
+.Ev BSED_MODE .
+.It Fl n
+Suppress automatic printing of the pattern space at the end of each cycle.
+.It Fl E
+Use extended regular expressions (ERE) instead of basic regular expressions
+(BRE).
+.It Fl e Ar script
+Append
+.Ar script
+to the editing script.
+Repeated
+.Fl e
+and
+.Fl f
+options are combined in argument order.
+A newline is inserted after each
+.Fl e
+fragment; in GNU and BSD modes, a newline is also inserted after a
+.Fl f
+file that lacks a trailing newline.
+.It Fl f Ar script_file
+Read script commands from
+.Ar script_file ,
+or from standard input if
+.Ar script_file
+is
+.Ql - .
+.It Fl -
+End option processing; treat all following arguments as operands.
+.It Fl Fl check
+Validate options, script syntax, sandbox rules, and regular expressions without
+running the script.
+Produces no standard output on success.
+.It Fl Fl explain
+Validate like
+.Fl Fl check
+and print the normalized compiled program to standard output.
+.It Fl Fl help
+Print a usage summary for the selected mode to standard output and exit.
+.It Fl Fl version
+Print the
+.Nm
+version and selected mode to standard output and exit.
+.El
+.Ss Shared GNU and BSD options
+Available under
+.Fl Fl mode Ns = Ns Cm gnu
+and
+.Fl Fl mode Ns = Ns Cm bsd :
+.Bl -tag -width Ds
+.It Fl r
+Alias for
+.Fl E .
+.It Fl u
+Minimize input and output buffering.
+Also disables batching of ordinary regular-file
+.Cm w
+writes.
+.El
+.Ss GNU mode options
+Require
+.Fl Fl mode Ns = Ns Cm gnu
+(or
+.Ev BSED_MODE Ns = Ns Cm gnu ) .
+GNU mode permits options after operands until
+.Fl -
+unless
+.Ev POSIXLY_CORRECT
+is set.
+.Bl -tag -width Ds
+.It Fl i Ns Oo Ar suffix Oc , Fl Fl in-place Ns Oo = Ns Ar suffix Oc
+Edit files in place, implying
+.Fl s .
+An optional backup
+.Ar suffix
+must be attached with no intervening space.
+Omitting
+.Ar suffix
+or passing a lone
+.Ql *
+disables backups; any
+.Ql *
+inside a longer suffix expands to the input pathname.
+See
+.Sx IN-PLACE EDITING .
+.It Fl s , Fl Fl separate
+Process each input file separately, resetting line numbers, address ranges, the
+hold space, and
+.Cm R
+readers.
+.It Fl z , Fl Fl null-data , Fl Fl zero-terminated
+Use NUL bytes instead of newlines as input and output record delimiters.
+.It Fl l Ar n , Fl Fl line-length Ns = Ns Ar n
+Wrap
+.Cm l
+output at
+.Ar n
+columns;
+.Ql 0
+disables wrapping.
+Defaults to
+.Ev COLS
+minus 1 when
+.Ev COLS
+is greater than 1, otherwise 70.
+.It Fl b , Fl Fl binary
+Accepted for compatibility; Unix I/O is already binary.
+.It Fl Fl quiet , Fl Fl silent
+Same as
+.Fl n .
+.It Fl Fl regexp-extended
+Same as
+.Fl E .
+.It Fl Fl expression Ns = Ns Ar script
+Same as
+.Fl e Ar script .
+.It Fl Fl file Ns = Ns Ar script_file
+Same as
+.Fl f Ar script_file .
+.It Fl Fl unbuffered
+Same as
+.Fl u .
+.It Fl Fl follow-symlinks
+Resolve symlink targets for input operands, including with
+.Fl i .
+During in-place editing, the target file is edited, the symlink stays intact,
+and any backup suffix applies to the target path.
+.It Fl Fl sandbox
+Reject the script before execution if it contains
+.Cm e ,
+.Cm r ,
+.Cm R ,
+.Cm w ,
+.Cm W ,
+.Cm s///e ,
+or
+.Cm s///w ,
+even in unreachable branches.
+This restricts script commands only; it is not operating-system isolation.
+.It Fl Fl debug
+Print the compiled program and trace input records, commands, and buffer state
+to standard output (even when
+.Fl i
+redirects edited data).
+Cannot be combined with
+.Fl Fl check
+or
+.Fl Fl explain .
+.It Fl Fl posix
+Enable stricter GNU POSIX script syntax and portability warnings while keeping
+the GNU command-line interface.
+This is not equivalent to
+.Fl Fl mode Ns = Ns Cm posix .
+.El
+.Ss BSD mode options
+Require
+.Fl Fl mode Ns = Ns Cm bsd
+(or
+.Ev BSED_MODE Ns = Ns Cm bsd ) .
+.Bl -tag -width Ds
+.It Fl i Ar suffix
+Edit each file separately in place.
+The
+.Ar suffix
+argument is required; pass an empty string
+.Pq Li "-i \(aq\(aq"
+to omit backups.
+.It Fl a
+Defer creating or opening
+.Cm w
+and
+.Cm s///w
+output files until a matching line writes to them, instead of truncating them
+at startup.
+.It Fl l
+Unbuffered operation, equivalent to
+.Fl u .
+In BSD mode, the wrap width for
+.Cm l
+comes from
+.Ev COLUMNS ,
+defaulting to 60.
+.El
+.Sh MODES
+POSIX mode is the default and targets POSIX.1-2024 with documented extensions.
+It omits in-place editing, NUL-delimited records, and shell execution.
+At end of input,
+.Cm N
+exits without automatically printing the old pattern space.
+.Pp
+GNU mode adds GNU options, GNU address forms, extra commands
+.Pq Cm e , F , Q , R , T , W , v , z ,
+numeric quit statuses, multiline regular expression flags, replacement case
+conversion, and execution tracing.
+At end of input,
+.Cm N
+prints the old pattern space unless
+.Fl n
+or
+.Ev POSIXLY_CORRECT
+is active.
+.Pp
+BSD mode targets the macOS
+.Xr sed 1
+dialect, not
+.Fx
+.Fl I
+or
+.Ox
+bare
+.Fl i .
+It uses Darwin's non-enhanced regular expression syntax on macOS, BSD script
+separators,
+.Cm \&,+ Ns Ar N
+ranges, line
+.Cm 0 ,
+.Ev COLUMNS
+for
+.Cm l ,
+and lazy
+.Cm w
+opens with
+.Fl a .
+BSD mode never executes shell commands.
+.Pp
+Key behavioral differences between the vendor modes:
+.Bl -column "In-place, no backup" "Print, then queued text" "Print; keep missing LF" -offset indent
+.It Sy Behavior Ta Sy GNU mode Ta Sy BSD mode
+.It "In-place, no backup" Ta Fl i Ta Fl i Li "\(aq\(aq"
+.It "In-place, backup" Ta Fl i Ns Li .bak Ta Fl i Li .bak
+.It "Short flag -l" Ta "Wrap width for l" Ta "Unbuffered I/O"
+.It "N at EOF" Ta "Usually auto-print" Ta "Do not auto-print"
+.It "On q" Ta "Print, then queued text" Ta "Print; keep missing LF"
+.El
+.Sh ADDRESSES AND REGULAR EXPRESSIONS
+Commands are separated by newlines or, where allowed, semicolons
+.Pq Ql \&; .
+A filename after
+.Cm r ,
+.Cm R ,
+.Cm w ,
+.Cm W ,
+or
+.Cm s///w
+extends to the end of its script line, including semicolons and
+.Ql # .
+In BSD mode,
+.Cm }
+and
+.Cm #
+cannot follow a command without a separator, and branch labels extend to the
+end of the line.
+Starting a script with
+.Ql #n
+suppresses automatic printing (POSIX checks the combined script, GNU checks
+only the first source, and BSD checks the start of each source).
+.Pp
+Most commands accept zero, one, or two comma-separated addresses, optionally
+followed by
+.Ql \&!
+to negate the selection:
+.Bl -tag -width Ds
+.It Ar N
+Match line
+.Ar N
+(1-based).
+.It Cm $
+Match the last line of input across all operands (skipping trailing empty
+files), or the last line of each file under
+.Fl s
+or
+.Fl i .
+.It Cm / Ns Ar RE Ns Cm / , Cm \e% Ns Ar RE Ns Cm %
+Match records matching
+.Ar RE .
+Any non-newline delimiter may replace
+.Ql % ;
+GNU and BSD modes require a single-byte delimiter.
+Append
+.Cm I
+for case-insensitive matching.
+GNU mode also accepts
+.Cm M
+for multiline matching, where
+.Ql ^
+and
+.Ql $
+match at embedded newlines and
+.Ql \&.
+and
+.Ql [^...]
+do not cross newlines.
+.It Ar addr1 , Ns Ar addr2
+Select an inclusive range from
+.Ar addr1
+through
+.Ar addr2 .
+In POSIX mode, a numeric range start that is skipped by a branch, deletion, or
+.Cm n
+or
+.Cm N
+read is not activated retroactively on later lines.
+.It "Dialect extensions"
+GNU mode adds
+.Ar first Ns Cm ~ Ns Ar step
+(every
+.Ar step Ns th
+line starting at
+.Ar first ) ,
+.Cm 0,/ Ns Ar RE Ns Cm /
+(allowing
+.Ar RE
+to match line 1),
+.Cm 0r Ar file
+(read before line 1), and second-address
+.Cm + Ns Ar N
+or
+.Cm ~ Ns Ar N .
+BSD mode accepts line
+.Cm 0
+and second-address
+.Cm \&,+ Ns Ar N .
+.El
+.Pp
+Regular expressions default to BRE;
+.Fl E
+(or
+.Fl r )
+selects ERE.
+An empty regular expression
+.Pq Ql //
+reuses the most recently executed regular expression, even if it did not match.
+Inside a regular expression,
+.Ql \en
+matches an embedded newline in the pattern space.
+.Pp
+Matching uses the host libc via
+.Fn regcomp
+and
+.Fn regexec
+.Po
+requiring
+.Dv REG_STARTEND
+.Pc .
+On macOS, a bounded byte-oriented matcher supplements a subset of
+backreferences and large GNU repeat intervals on ASCII input.
+Complex patterns can still vary with the host libc, and multibyte regular
+expressions are supported only in UTF-8 locales.
+.Sh COMMANDS
+.Bl -tag -width Ds
+.It Cm p , Cm P
+Print the pattern space, or print up to its first embedded newline (or record
+delimiter).
+.It Cm d , Cm D
+Delete the pattern space and start the next cycle.
+.Cm D
+deletes through the first embedded newline (or delimiter) and restarts the
+script from the first command if text remains; otherwise it starts the next
+cycle.
+.It Cm n , Cm N
+.Cm n
+prints the pattern space if automatic printing is on, drains queued text, and
+reads the next record.
+.Cm N
+appends a delimiter and the next input record to the pattern space.
+At end of input,
+.Cm N
+exits without auto-printing in POSIX and BSD modes; GNU mode auto-prints unless
+.Fl n
+or
+.Ev POSIXLY_CORRECT
+is set.
+.It Cm q Oo Ar status Oc , Cm Q Oo Ar status Oc
+Quit after the current cycle; GNU
+.Cm Q
+skips automatic printing.
+GNU mode accepts an optional numeric exit
+.Ar status ,
+reduced modulo 256.
+On
+.Cm q ,
+POSIX drains queued
+.Cm a
+and
+.Cm r
+text before printing and finishes a pending output line; GNU prints before
+draining queued text; BSD prints first and preserves a missing final newline.
+.It Cm h , Cm H , Cm g , Cm G , Cm x
+Copy
+.Pq Cm h , Cm g
+or append with a delimiter
+.Pq Cm H , Cm G
+between the pattern and hold spaces;
+.Cm x
+exchanges them.
+.It Cm s/ Ns Ar RE Ns Cm / Ns Ar replacement Ns Cm / Ns Oo Ar flags Oc
+Substitute matches in the pattern space; see
+.Sx SUBSTITUTION .
+.It Cm y/ Ns Ar from Ns Cm / Ns Ar to Ns Cm /
+Translate characters in
+.Ar from
+to the corresponding characters in
+.Ar to .
+Both strings must have the same character count.
+.It Cm a Ar text , Cm i Ar text , Cm c Ar text
+Queue
+.Ar text
+to write after the current cycle
+.Pq Cm a ,
+write
+.Ar text
+immediately
+.Pq Cm i ,
+or replace the selected line or range with
+.Ar text
+and start the next cycle
+.Pq Cm c .
+Continue across script lines with a trailing backslash.
+In BSD mode use a backslash and newline after
+.Cm a ,
+.Cm i ,
+or
+.Cm c .
+.It Cm r Ar file , Cm w Ar file
+Queue the contents of
+.Ar file
+for output before the next input read
+.Pq Cm r ,
+or write the pattern space to
+.Ar file
+.Pq Cm w .
+A missing or unreadable
+.Cm r
+file produces no output and no error.
+Output files are created and truncated at startup unless BSD
+.Fl a
+is given; GNU mode recognizes
+.Pa /dev/stdout
+and
+.Pa /dev/stderr .
+.It Cm R Ar file , Cm W Ar file
+GNU: queue one line from
+.Ar file
+per execution (sharing one cursor per filename, reset by
+.Fl s ) ,
+or write the first line of the pattern space to
+.Ar file .
+.It Cm e Op Ar command
+GNU: execute
+.Ar command
+with
+.Pa /bin/sh
+.Fl c
+and copy its output to the stream.
+With no argument, execute the pattern space and replace it with the command's
+output.
+Blocked by
+.Fl Fl sandbox .
+.It Cm F
+GNU: print the current input filename
+.Po
+.Ql -
+for standard input, or the resolved path under
+.Fl Fl follow-symlinks
+.Pc .
+.It Cm z
+GNU: clear the pattern space.
+.It Cm v Op Ar version
+GNU: require compatibility with at least GNU sed
+.Ar version
+(currently up to 4.10); fail with a script error if a newer version is
+requested.
+.It Cm l Op Ar width
+Print an unambiguous backslash-escaped listing of the pattern space, ending
+each line with
+.Ql $ .
+GNU mode accepts an optional
+.Ar width
+argument;
+.Ql 0
+disables wrapping.
+.It Cm \&=
+Print the current input line number.
+.It Cm { Ar commands Cm }
+Group commands under a single address or
+.Ql \&!
+negation.
+.It Cm \&: Ar label , Cm b Oo Ar label Oc , Cm t Oo Ar label Oc , Cm T Oo Ar label Oc
+Define a target
+.Ar label ;
+branch unconditionally
+.Pq Cm b ;
+branch if a substitution succeeded since the last input read or conditional
+branch
+.Pq Cm t ;
+or branch if no substitution succeeded (GNU
+.Cm T ) .
+Omitting
+.Ar label
+branches to the end of the script.
+.It Cm #
+Comment extending to the end of the script line.
+.El
+.Sh SUBSTITUTION
+The substitution command has the form
+.Cm s/ Ns Ar RE Ns Cm / Ns Ar replacement Ns Cm / Ns Oo Ar flags Oc .
+Any delimiter other than backslash or newline may replace
+.Ql /
+(single-byte required in GNU and BSD modes).
+.Pp
+In
+.Ar replacement :
+.Bl -tag -width Ds
+.It Ql &
+Expands to the entire match.
+.It Cm \e1 No through Cm \e9
+Expand to the corresponding captured group.
+.Ql \e0
+also expands to the entire match in POSIX and GNU modes, and to literal
+.Ql 0
+in BSD mode.
+.It Cm \e Ns Aq Ar newline
+Inserts a literal newline.
+.It Cm \eU , Cm \eL , Cm \eu , Cm \el , Cm \eE
+GNU: convert subsequent replacement text to uppercase
+.Pq Ql \eU
+or lowercase
+.Pq Ql \eL ,
+convert only the next character
+.Pq Cm \eu , Cm \el ,
+or stop case conversion
+.Pq Ql \eE .
+.El
+.Pp
+Supported flags:
+.Bl -tag -width Ds
+.It Cm g
+Replace all non-overlapping matches on the line, not only the first.
+.It Ar N
+Replace only the
+.Ar N Ns th
+match (positive integer).
+POSIX and GNU allow combining
+.Ar N
+with
+.Cm g
+to replace from the
+.Ar N Ns th
+match onward; BSD rejects combining them.
+.It Cm p
+Print the pattern space if a substitution was made.
+.It Cm i , Cm I
+Match case-insensitively (rejected under GNU
+.Fl Fl posix ) .
+.It Cm m , Cm M
+GNU: multiline matching (with
+.Fl z ,
+matches per NUL-separated record).
+.It Cm w Ar file
+Write the pattern space to
+.Ar file
+if a substitution was made.
+Must be the last flag;
+.Ar file
+runs to the end of the line.
+.It Cm e
+GNU: execute the resulting pattern space with
+.Pa /bin/sh
+.Fl c
+when a substitution was made and replace the pattern space with the output.
+Blocked by
+.Fl Fl sandbox .
+.El
+.Sh IN-PLACE EDITING
+In-place editing is available in GNU
+.Pq Fl i Ns Oo Ar suffix Oc
+and BSD
+.Pq Fl i Ar suffix
+modes and requires at least one file operand.
+Each file starts with fresh numbering, ranges, and hold space.
+.Pp
+Each operand must be a regular file.
+By default,
+.Nm
+refuses a final symbolic link instead of replacing the link with a new file.
+In GNU mode,
+.Fl Fl follow-symlinks
+resolves the symlink chain, edits the target file in place, leaves the link
+intact, and applies any backup suffix to the target path.
+.Pp
+For each file,
+.Nm
+writes a temporary file in the target's directory, checks that the original
+file was not replaced or changed mid-edit, copies ownership and ordinary
+permission bits
+.Pq Li 0777 ,
+flushes and closes the temporary file, creates any requested backup via a hard
+link (which may overwrite an existing backup), and atomically renames the
+temporary file over the input.
+.Pp
+Set-ID bits, ACLs, and extended attributes are not preserved, and other hard
+links to the input file continue to point to the original data.
+Multi-file edits are not atomic as a group: an error partway through can leave
+earlier files changed or a backup updated, and a crash can leave a temporary
+file behind.
+Combining
+.Fl n
+with
+.Fl i
+without an explicit print command can empty the edited files.
+Destinations of
+.Cm w
+and
+.Cm s///w
+are separate writes, outside the in-place replacement.
+.Sh BYTE AND STREAMING BEHAVIOR
+Input is read incrementally so commands such as
+.Cm 1q
+can exit while a pipe writer is still connected.
+When exiting early from a seekable regular file on standard input, unread
+buffered bytes are sought back to the next line boundary.
+Ordinary regular-file
+.Cm w
+writes may be batched for throughput; use
+.Fl u
+(or BSD
+.Fl a
+or
+.Fl l )
+when another process must observe written lines immediately.
+.Pp
+As an extension to POSIX text rules, ordinary output preserves a missing final
+newline.
+Use the appropriate dialect when
+.Cm q
+end-of-line behavior matters byte for byte, or GNU
+.Fl z
+for NUL-delimited records.
+.Pp
+Character classification and encoding follow the active locale.
+UTF-8 locales support multibyte characters in scripts, delimiters (POSIX mode),
+.Cm y
+translations,
+.Cm l
+listings, and regular expressions.
+Other multibyte encodings are not supported.
+Set
+.Ev LC_ALL Ns = Ns Cm C
+to process arbitrary bytes reliably.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev BSED_MODE
+Default dialect
+.Pq Cm posix , Cm gnu , No or Cm bsd
+when no leading
+.Fl Fl mode Ns = Ns Ar mode
+is given.
+An invalid value is an error.
+.It Ev POSIXLY_CORRECT
+In GNU mode, stops option permutation at the first operand and disables
+automatic printing of the old pattern space when
+.Cm N
+reaches end of input.
+.It Ev COLS
+GNU mode: sets the default wrap width for
+.Cm l
+to
+.Ev COLS
+minus 1 when greater than 1; otherwise 70.
+.It Ev COLUMNS
+BSD mode: sets the default wrap width for
+.Cm l ,
+defaulting to 60 when unset or empty; a nonnumeric nonempty value yields 0 (no
+wrapping).
+.It Ev NO_COLOR
+A nonempty value disables caret color highlighting in diagnostics.
+.It Ev TERM
+Caret highlighting is enabled only when standard error is a terminal and
+.Ev TERM
+is nonempty and not
+.Ql dumb .
+.It Ev LC_ALL , Ev LC_CTYPE , Ev LANG
+Select the character locale.
+Use
+.Ev LC_ALL Ns = Ns Cm C
+for arbitrary raw bytes, or a UTF-8 locale for multibyte text.
+.El
+.Pp
+.Nm
+reads no startup, configuration, or rc files.
+Child shells spawned by GNU
+.Cm e
+and
+.Cm s///e
+inherit the process environment.
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+Success, including
+.Fl Fl check ,
+.Fl Fl explain ,
+.Fl Fl help ,
+.Fl Fl version ,
+and a script exiting via
+.Cm q 0
+or
+.Cm Q 0 .
+.It 1
+Usage or option error, script parse or compile error,
+.Fl Fl sandbox
+rejection, or execution-time regular expression failure (including no previous
+regular expression or exhaustion of the backtracking limit).
+.It 2
+Input or output error, including an unreadable file operand, write failure, or
+failure to finish an in-place edit.
+.It 4
+In-place edit refused (non-regular file, symlink without
+.Fl Fl follow-symlinks ,
+symlink resolution failure, or backup/temporary-file setup error), GNU
+.Fl i
+with no file operand, or a fatal GNU regular expression diagnostic.
+.It Ar N
+In GNU mode,
+.Cm q Ar N
+or
+.Cm Q Ar N
+exits with
+.Ar N
+modulo 256 unless an I/O error or refused in-place edit supersedes it.
+.El
+.Pp
+The exit status of a shell command invoked by GNU
+.Cm e
+or
+.Cm s///e
+is not propagated as the editor's exit status.
+.Sh EXAMPLES
+Replace every occurrence of
+.Ql red
+with
+.Ql green
+on each line:
+.Pp
+.Dl "printf \(aqred red\enblue\en\(aq | bsed \(aqs/red/green/g\(aq"
+.Pp
+Print lines matching a pattern:
+.Pp
+.Dl "bsed -n \(aq/^error/p\(aq log.txt"
+.Pp
+Swap colon-separated fields using extended regular expressions:
+.Pp
+.Dl "bsed -En \(aqs/^([^:]+):([0-9]+)$/\e2=\e1/p\(aq data"
+.Pp
+Print the last line followed by the first using the hold space:
+.Pp
+.Dl "bsed -n \(aq1h;$ { G;p; }\(aq input.txt"
+.Pp
+Edit a file in place in GNU mode without a backup, or keeping
+.Pa file.bak :
+.Pp
+.Dl "bsed --mode=gnu -i \(aqs/old/new/g\(aq file"
+.Dl "bsed --mode=gnu -i.bak \(aqs/old/new/g\(aq file"
+.Pp
+Edit a file in place in BSD mode without a backup (note the explicit empty
+suffix):
+.Pp
+.Dl "bsed --mode=bsd -i \(aq\(aq \(aqs/old/new/g\(aq file"
+.Pp
+Validate a script silently before running it, or print its normalized form:
+.Pp
+.Dl "bsed --check -f rules.sed"
+.Dl "bsed --mode=gnu --explain \(aqs/foo/bar/g\(aq"
+.Pp
+Run a GNU script while blocking shell execution and file I/O commands:
+.Pp
+.Dl "bsed --mode=gnu --sandbox -f rules.sed data"
+.Sh DIAGNOSTICS
+All diagnostics are written to standard error.
+Standard output carries only edited data or explicitly requested
+.Fl Fl explain ,
+.Fl Fl debug ,
+.Fl Fl help ,
+or
+.Fl Fl version
+output, with no unsolicited escape sequences.
+.Pp
+POSIX and BSD script errors report the source, line number, and 1-based byte
+column, followed by an escaped excerpt with a caret aligned to terminal display
+cells.
+Only the caret is highlighted on a capable terminal; set
+.Ev NO_COLOR
+to disable highlighting.
+GNU mode uses plain GNU-style diagnostics.
+.Sh COMPATIBILITY
+.Nm
+is not a byte-for-byte clone of any vendor
+.Xr sed 1 .
+Diagnostic text, option-parsing edge cases, malformed encodings, regular
+expression details, and some exit statuses differ.
+.Fl Fl version
+always identifies
+.Nm ,
+never GNU sed.
+GNU
+.Fl Fl debug
+omits GNU sed's regular expression register dumps and is not identical to GNU's
+trace output.
+.Pp
+On macOS, the bounded byte matcher covers only a subset of backreferences and
+GNU repeat intervals above libc's repeat limit on ASCII data; it does not cover
+all group, alternation, case-folding, or multibyte combinations.
+BSD mode targets macOS
+.Xr sed 1 ,
+not
+.Fx
+.Fl I
+or
+.Ox
+bare
+.Fl i .
+Dialects are explicit opt-in choices via
+.Fl Fl mode Ns = Ns Ar mode
+or
+.Ev BSED_MODE ,
+never auto-detected.
+.Sh SEE ALSO
+.Xr sed 1 ,
+.Xr re_format 7
+.Sh STANDARDS
+The default mode aims to follow POSIX.1-2024
+.Xr sed 1 ,
+with documented extensions for missing final newlines, streaming, UTF-8 text,
+and script inspection.
+.Sh SECURITY CONSIDERATIONS
+Only GNU mode supports
+.Cm e
+and
+.Cm s///e .
+Both run
+.Pa /bin/sh
+.Fl c
+with the caller's privileges and may execute text derived from input data.
+Use them only with trusted scripts and trusted input.
+Embedded NUL bytes in executed commands are rejected.
+.Pp
+.Fl Fl sandbox
+inspects the entire parsed program, including unreachable branches, and rejects
+any script using
+.Cm e ,
+.Cm r ,
+.Cm R ,
+.Cm w ,
+.Cm W ,
+.Cm s///e ,
+or
+.Cm s///w .
+It is a script-level check, not operating-system isolation: it does not
+restrict
+.Fl f ,
+input file operands,
+.Fl i ,
+or resource usage.
