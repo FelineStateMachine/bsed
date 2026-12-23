@@ -103,7 +103,12 @@ def run(exe, case, cwd, validate=False):
             signal.alarm(0)
         if proc.returncode:
             raise sp.CalledProcessError(proc.returncode, cmd)
-    return {'ns': elapsed, 'rss': usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)}
+    # Linux can include the Python launcher's pre-exec high-water mark,
+    # which grows with fixture size and masks the editor's own peak.
+    sample = {'ns': elapsed}
+    if sys.platform == 'darwin':
+        sample['rss'] = usage.ru_maxrss
+    return sample
 
 
 def compare(editors, cases, cwd, rounds, report):
@@ -129,9 +134,12 @@ def compare(editors, cases, cwd, rounds, report):
         fields = []
         for k, r in row['editors'].items():
             ns = statistics.median(s['ns'] for s in r['samples'])
-            r.update(ms=ns / 1e6, mib_s=size / MIB * 1e9 / ns,
-                     rss_mib=statistics.median(s['rss'] for s in r['samples']) / MIB)
-            fields.append(f"{k} {r['ms']:.2f}ms {r['mib_s']:.1f}MiB/s {r['rss_mib']:.1f}MiB")
+            r.update(ms=ns / 1e6, mib_s=size / MIB * 1e9 / ns)
+            field = f"{k} {r['ms']:.2f}ms {r['mib_s']:.1f}MiB/s"
+            if 'rss' in r['samples'][0]:
+                r['rss_mib'] = statistics.median(s['rss'] for s in r['samples']) / MIB
+                field += f" {r['rss_mib']:.1f}MiB"
+            fields.append(field)
         print(f'{name:10s} ' + ' | '.join(fields), flush=True)
         report['results'][name] = row
 
