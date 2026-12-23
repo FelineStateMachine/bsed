@@ -95,7 +95,13 @@ priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> StartOut
         err => {
             let stage = failure_stage(InPlace.stage())
             let backup_path = std.path.OsPath.from_bytes(backup.view_of())
-            if !gnu {
+            // Only the no-follow stat of the final component distinguishes a
+            // symlink this way. ELOOP while pinning the parent is not a hint.
+            if stage is .NotRegular && err.code == std.os.ELOOP {
+                let hint = if gnu { "; use --follow-symlinks to edit its target" } else { "" }
+                std.sys.Stdio.eprintln("bsed: refusing to edit symbolic link ${name.display_safe()}$hint")
+                .Refused
+            } else if !gnu {
                 std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: cannot edit in place: ${err.message()}")
                 .Refused
             } else {

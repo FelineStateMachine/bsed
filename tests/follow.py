@@ -28,9 +28,21 @@ with tempfile.TemporaryDirectory(prefix='bsed follow ') as directory:
     (root / 'la1').symlink_to('a')
     (root / 'la2').symlink_to('la1')
     for mode, flags in [('gnu', ['-i']), ('bsd', ['-i', ''])]:
-        run([*flags, 's/one/ONE/', 'la1'], mode=mode, status=4)
+        p = run([*flags, 's/one/ONE/', 'la1'], mode=mode, status=4)
         assert (root / 'la1').is_symlink() and (root / 'la1').readlink() == Path('a')
         assert (root / 'a').read_bytes() == b'one\n'
+        assert p.stdout == b'' and p.stderr and not list(root.glob('.bsed-*'))
+        assert b'symbolic link' in p.stderr
+        if mode == 'gnu':
+            assert b'--follow-symlinks' in p.stderr
+        else:
+            assert b'--follow-symlinks' not in p.stderr
+    # Directory diagnostics stay put and do not suggest following symlinks.
+    (root / 'dir').mkdir()
+    p = run(['-i', 's/one/ONE/', 'dir'], mode='gnu', status=4)
+    assert b'not a regular file' in p.stderr and b'--follow-symlinks' not in p.stderr
+    p = run(['-i', '', 's/one/ONE/', 'dir'], mode='bsd', status=4)
+    assert p.stderr and b'--follow-symlinks' not in p.stderr and b'symbolic link' not in p.stderr
 
     # GNU F resolves one or several levels, including absolute targets, and
     # prints each resolved operand. --follow-symlinks leaves stdin alone.
