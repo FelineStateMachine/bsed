@@ -18,6 +18,40 @@ blood build --release -o bsed
 
 Run the offline compiler, unit, CLI, and completion test suite with `just test`.
 
+## Packaging
+
+From the repository root, fetch dependencies, build the archives, and verify
+their checksums in a subshell:
+
+```sh
+blood pkg fetch
+just package
+(cd dist && shasum -a 256 -c SHA256SUMS)
+```
+
+`just package` cross-builds six targets (`macos`, `linux`, and `windows`, each
+for `arm64` and `x86_64`) into `dist/` along with `SHA256SUMS`, producing
+`.tar.gz` archives for macOS and Linux and `.zip` archives for Windows. Pass a
+target name such as `just package macos-arm64` to build a single archive. Each
+archive contains the executable, manual page, three shell completions, the MIT
+license, and Blood notices.
+
+Cross-building has been tested on Apple Silicon macOS with Xcode Command Line
+Tools (Clang 16+), Python 3.10+, `just`, Blood 0.0.19, and Zig 0.17.0 (for
+Linux and Windows targets).
+
+Current platform status and limits:
+
+- **macOS:** no Apple Developer ID or notarization. Apple Silicon builds are
+  tested natively, and Intel builds run CLI tests under Rosetta.
+- **Linux:** experimental; binaries target glibc 2.29 or newer and have only
+  been cross-linked, not run or tested on Linux.
+- **Windows:** experimental; binaries have only been cross-linked, not run or
+  tested on Windows.
+
+When publishing archives to a forge release, do not upload `dist/SHA256SUMS`
+as an asset; the forge generates its own signed checksum file.
+
 ## Prefix install and removal
 
 Install under a prefix you control without replacing system `sed` or editing
@@ -64,7 +98,7 @@ printf 'alpha\nbeta\n' | PATH="$PWD/.compat/bin/gnu:$PATH" sed -n '0,/alpha/p'
 - **Dialects and config.** Leading `--mode=posix` (default), `--mode=gnu`, or
   `--mode=bsd` overrides `BSED_MODE`. `bsed` never auto-detects a dialect and
   reads no rc, startup, or project config files.
-- **GNU `e` / `s///e` and `--sandbox`.** Only GNU mode runs `/bin/sh -c` via `e`
+- **GNU `e` / `s///e` and `--sandbox`.** On Unix, only GNU mode runs `/bin/sh -c` via `e`
   or `s///e` (with your privileges, potentially on input text—trust both script
   and input). `--mode=gnu --sandbox` rejects scripts using `e`, `r`, `R`, `w`,
   `W`, `s///e`, or `s///w` before running (even in unreachable branches), but is

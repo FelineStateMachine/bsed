@@ -946,6 +946,27 @@ Dialects are explicit opt-in choices via
 or
 .Ev BSED_MODE ,
 never auto-detected.
+.Pp
+Windows support is experimental; binaries have only been cross-linked and have
+not yet been run or tested on Windows.
+On Windows,
+.Nm
+uses native file handling, and Unix permission and owner bit semantics do not
+carry over.
+In-place editing
+.Pq Fl i
+requires host filesystem support for handle-relative operations, stable file
+identity, and hard links for backups.
+GNU shell evaluation via
+.Ql e
+and
+.Ql s///e
+is rejected before any side effects because
+.Pa /bin/sh
+is not a Windows interface;
+.Nm
+never implicitly launches
+.Ql cmd.exe .
 .Sh SEE ALSO
 .Xr sed 1 ,
 .Xr re_format 7

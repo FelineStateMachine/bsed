@@ -8,6 +8,7 @@ test: build
     blood lint bsed
     blood test
     sh tests/cli/smoke.sh ./bsed
+    python3 -B tests/cli/portable.py ./bsed
     sh tests/cli/posix.sh ./bsed
     sh tests/cli/files.sh ./bsed
     sh tests/cli/utf8.sh ./bsed
@@ -51,3 +52,8 @@ perf-check:
     blood test --release -k steady-state -k 'retry scratch'
     blood test --release -k seeded --seeds 32
     python3 -B tests/perf_check.py
+
+# Build developer archives and checksums without publishing.
+[positional-arguments]
+package *targets:
+    python3 -B tools/package.py "$@"

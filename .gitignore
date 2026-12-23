@@ -10,3 +10,4 @@
 
 /.compat/
 __pycache__/
+/dist/

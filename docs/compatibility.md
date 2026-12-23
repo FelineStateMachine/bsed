@@ -42,6 +42,18 @@ overrides the environment). `bsed` reads no startup or rc files.
 See [the manual](../man/bsed.1) for full command, option, regex, and exit-code
 details.
 
+## Windows
+
+Windows builds are experimental and have not yet been run or tested on Windows
+(full test coverage is currently macOS-only).
+
+`bsed` uses native Windows file handling, and Unix permission and owner bit
+semantics do not carry over. In-place editing (`-i`) requires host filesystem
+support for handle-relative operations, stable file identity, and hard links
+for backups. GNU shell evaluation (`e` and `s///e`) is rejected before any
+side effects because POSIX `/bin/sh` is not a Windows interface; `bsed` never
+implicitly launches `cmd.exe`.
+
 ## Upstream test results
 
 The table below reports a full `just compat --uutils-control` run on macOS
