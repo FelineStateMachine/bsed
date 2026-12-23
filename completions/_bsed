@@ -1,0 +1,42 @@
+#compdef bsed
+
+local mode=${BSED_MODE:-posix}
+local -a flags
+flags=(
+  '-n[suppress automatic printing]'
+  '-E[use extended regular expressions]'
+  '*-e+[append an expression]:script:'
+  '*-f+[read commands from a file]:script file:_files'
+  '--help[show help for this mode]'
+  '--version[show bsed version]'
+  '(--explain --debug)--check[validate without editing]'
+  '(--check --debug)--explain[print the program without executing it]'
+)
+if (( CURRENT == 2 )); then
+  flags+=('--mode=-[select dialect]:mode:(posix gnu bsd)')
+elif [[ $words[2] == --mode=* ]]; then
+  mode=${words[2]#--mode=}
+  # Tell _arguments to skip the dialect selector, not to treat it as a file.
+  words[2]=()
+  (( CURRENT-- ))
+fi
+if [[ $mode == gnu || $mode == bsd ]]; then
+  flags+=('-r[use extended regular expressions]' '-u[minimize buffering]')
+fi
+if [[ $mode == gnu ]]; then
+  flags+=(
+    '-i-[edit in place, attach optional backup suffix]::suffix:'
+    '--in-place=-[edit in place]::suffix:'
+    '-l+[set l wrap width]:width:' '--line-length=[set l wrap width]:width:'
+    '*--expression=[append an expression]:script:' '*--file=[read commands]:script file:_files'
+    '--silent' '--quiet' '--regexp-extended' '--unbuffered' '-s' '--separate'
+    '-b' '--binary' '-z' '--null-data' '--zero-terminated'
+    '--follow-symlinks[resolve symbolic links]'
+    '--sandbox[reject shell and script file commands]'
+    '(--check --explain)--debug[run and trace the program]'
+    '--posix[use stricter GNU script syntax]'
+  )
+elif [[ $mode == bsd ]]; then
+  flags+=('-i+[edit in place]:backup suffix:' '-l[minimize buffering]' '-a[open write files lazily]')
+fi
+_arguments -s "${flags[@]}" '*:file:_files'

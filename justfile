@@ -20,6 +20,7 @@ test: build
     python3 tests/gnu.py ./bsed
     python3 tests/writebuf.py ./bsed
     python3 tests/bsd.py ./bsed
+    sh tests/completions.sh
 
 # Opt-in vendor compatibility matrix (downloads pinned upstream sources).
 [positional-arguments]
