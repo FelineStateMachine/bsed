@@ -1,6 +1,6 @@
 # Build an optimized binary in the repository root.
 build:
-    blood build --release -o bsed
+    blood build --release --strip-blame --opt 2 {{if os() == 'macos' { '--lto full' } else { '' }}} -o bsed
 
 # Run compiler checks, unit tests and black-box CLI tests.
 test: build

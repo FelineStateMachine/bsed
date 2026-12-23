@@ -137,7 +137,11 @@ def compare(editors, cases, cwd, rounds, report):
 
 
 def build(src, exe, *opts):
-    sp.run(['blood', 'build', '--release', *opts, '-o', exe], cwd=src, check=True)
+    if not opts:
+        opts = ['--opt', '2']
+        if sys.platform == 'darwin':
+            opts.extend(['--lto', 'full'])
+    sp.run(['blood', 'build', '--release', '--strip-blame', *opts, '-o', exe], cwd=src, check=True)
     return exe
 
 

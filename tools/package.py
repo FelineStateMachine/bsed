@@ -25,7 +25,7 @@ def compile_editor(target, exe, work):
     cmd = ['blood', 'build', '--release', '--target', triple]
     env = dict(os.environ, BLOOD_CPU='generic')
     if target == 'macos-arm64':
-        sp.run([*cmd, '-o', exe], env=env, check=True)
+        sp.run([*cmd, '--strip-blame', '--opt', '2', '--lto', 'full', '-o', exe], env=env, check=True)
         return
 
     # Emit the pinned Blood compiler's LLVM modules into a fresh directory;
@@ -33,7 +33,7 @@ def compile_editor(target, exe, work):
     ir = work / 'ir'
     sp.run([*cmd, '--emit', 'ir', '-o', ir], env=env, check=True)
     modules = sorted(ir.glob('*.ll'))
-    flags = ['-O3', '-ffp-contract=off', '-Wno-override-module',
+    flags = ['-O2', '-ffp-contract=off', '-Wno-override-module',
              '-ffunction-sections', '-fdata-sections']
     if platform == 'macos':
         # Blood 0.0.19 uses Darwin's 64-bit inode layout. On Intel the
