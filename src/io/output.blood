@@ -102,12 +102,11 @@ priv fn copy_file(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdio 
 }
 
 // R shares one cursor per filename. Keep only the unread input block
-// and the next record; -s starts fresh for each main input operand.
+// for each cursor; -s starts fresh for each main input operand.
 priv struct Reader {
     // One persistent operand per cursor, shared by all R commands for it.
     operand: Vec<str>
     stream: Input
-    scratch: std.bytes.Bytes
 }
 
 priv fn close_readers(mut out: Output) needs { std.sys.Fs, std.sys.Stdio } {
@@ -115,8 +114,19 @@ priv fn close_readers(mut out: Output) needs { std.sys.Fs, std.sys.Stdio } {
     out.readers.clear()
 }
 
-priv fn read_next(mut reader: Reader) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } {
-    read_line(mut reader.stream, reader.operand, mut reader.scratch)
+// A queued R never edits its input. Copy through the delimiter straight
+// from the read buffer, even when the record spans several refills.
+priv fn append_record(mut reader: Reader, mut data: std.bytes.Bytes, mut pending: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } {
+    while reader.stream.at < reader.stream.buffer.len() || refill(mut reader.stream, reader.operand, false) {
+        if pending { data.push_byte(reader.stream.delimiter); pending = false }
+        let bytes = reader.stream.buffer.view_of()
+        let end = std.bytes.find_byte(bytes, reader.stream.at, bytes.len(), reader.stream.delimiter)
+        let next = if end < bytes.len() { end + 1 } else { end }
+        data.push_bytes(bytes[reader.stream.at..next])
+        reader.stream.at = next
+        if end < bytes.len() { break }
+    }
 }
 
 priv fn copy_record(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } fails { std.sys.IoError } {
@@ -133,13 +143,9 @@ priv fn copy_record(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdi
         stream.delimiter = out.delimiter
         stream.utf8 = out.utf8
         stream.next = 1
-        out.readers.push(Reader { operand: [path.clone()], stream, scratch: std.bytes.Bytes.new() })
+        out.readers.push(Reader { operand: [path.clone()], stream })
     }
-    if read_next(mut out.readers[index]) {
-        separate(mut out)
-        out.data.push_bytes(out.readers[index].scratch)
-        if out.readers[index].stream.terminated { out.data.push_byte(out.delimiter) }
-    }
+    append_record(mut out.readers[index], mut out.data, mut out.pending_lf)
 }
 
 priv fn drain_queue(script: Script, mut out: Output) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } fails { std.sys.IoError } {

@@ -82,6 +82,12 @@ with tempfile.TemporaryDirectory(prefix='bsed gnu ') as directory:
     check(['-n', '-e', 'R rsrc'], b'x\n', b'one\n')
     Path('runterminated').write_bytes(b'one\ntwo')
     check(['-n', '-e', 'R runterminated'], b'a\nb\nc\n', b'one\ntwo')
+    block = b'a' * 65535 + b'\n\n' + b'b' * 131072 + b'\xff'
+    Path('rblocks').write_bytes(block)
+    check(['-n', 'R rblocks'], b'1\n2\n3\n4', block)
+    check(['R rblocks'], b'last', b'last\n' + block[:65536])
+    Path('rempty').write_bytes(b'')
+    check(['R rempty'], b'last', b'last')
     Path('rzero').write_bytes(b'one\0two\0')
     check(['-z', '-n', '-e', 'R rzero'], b'a\0b\0', b'one\0two\0')
     check(['-e', 'R missing'], b'a\n', b'a\n')
