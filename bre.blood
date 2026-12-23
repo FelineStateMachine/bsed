@@ -256,6 +256,14 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries
                 }
                 let max = std.num.min(op.high, (line.len() - pos) / stride)
                 let n: u64 = 0
+                // A dot always consumes one byte in this byte-only VM. Charge
+                // the same work budget as the scalar loop, including on retry.
+                if op.atom is .Any {
+                    if budget < max { return -2 }
+                    budget -= max
+                    n = max
+                    pos += max
+                }
                 while n < max {
                     if budget < stride { return -2 }
                     budget -= stride
@@ -429,4 +437,14 @@ test "BRE retry scratch stays allocation-free after warmup" {
     assert std.u64.black_box(ok) == 128
     assert pairs[0] == 0 && pairs[1] == 4 && pairs[2] == 0 && pairs[3] == 2
     assert std.perf.heap_allocs() == before
+}
+
+test "byte dot spans NUL, respects bounds and retries a shorter capture" {
+    let .Some(bre) = compile_bre(r#"^\(.\{2,4\}\)\1$"#) else { assert false; return }
+    let pairs: [u64; 4] = [0; 4]
+    let retries: Vec<BreRetry> = []
+    assert exec_bre(bre, "a\x00ba\x00b", 0, mut pairs, mut retries) == 1
+    assert pairs[1] == 6 && pairs[2] == 0 && pairs[3] == 3
+    assert exec_bre(bre, "aa", 0, mut pairs, mut retries) == 0
+    assert exec_bre(bre, "abcdeabcde", 0, mut pairs, mut retries) == 0
 }
