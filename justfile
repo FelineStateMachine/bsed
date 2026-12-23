@@ -33,3 +33,8 @@ shim mode: build
     printf '%s\n' '#!/bin/sh' "export BSED_MODE=$mode" 'exec "$(dirname "$0")/../../../bsed" "$@"' > "$dir/sed"
     chmod 755 "$dir/sed"
     echo "$PWD/$dir/sed"
+
+# Interleaved release CLI comparison. See PERFORMANCE.md for setup.
+[positional-arguments]
+bench *args:
+    python3 -B tests/bench.py "$@"

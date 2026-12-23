@@ -1,0 +1,215 @@
+"""Interleaved release CLI comparison. No downloads; see PERFORMANCE.md."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import shutil
+import signal
+import statistics
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+from upstream import gnu
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = '0faf318d20b078746a1fb634285de5c93c016b17'
+MIB = 1 << 20
+UTF8 = 'en_US.UTF-8'
+# name, arguments, fixture, locale, GNU-only. No editor-specific script rewrites.
+CASES = [
+    ('startup', ['-n', '1p'], 'tiny', 'C', False),
+    ('copy', [''], 'rows', 'C', False),
+    ('delete', ['d'], 'rows', 'C', False),
+    ('sub', ['s/abc/xyz/g'], 'rows', 'C', False),
+    ('miss', ['s/missing/xyz/g'], 'rows', 'C', False),
+    ('ere', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'], 'rows', 'C', False),
+    ('backref', [r's/\(a.*\)\1/z/'], 'rows', 'C', False),
+    ('hold', ['h;s/alpha/A/;x;G'], 'rows', 'C', False),
+    ('range', ['-n', '/^start/,/^end/p'], 'rows', 'C', False),
+    ('translate', ['y/abc/ABC/'], 'rows', 'C', False),
+    ('unicode', ['y/éaβ/αBç/'], 'utf8', UTF8, False),
+    ('long', ['s/needle/hit/g'], 'long', 'C', False),
+    ('nul', ['-z', 's/abc/q/g'], 'nul', 'C', True),
+    ('read', ['-n', 'R extra'], 'rows', 'C', True),
+    ('write', ['-n', 'W result'], 'rows', 'C', True),
+]
+
+
+def fixtures(folder, count):
+    folder.mkdir(exist_ok=True)
+    rows = b''.join(tag + b' alpha abc abc beta:123 alpha:42\n'
+                    for tag in [b'start', b'middle', b'end', b'other']) * (count // 4)
+    for name, data in [('rows', rows), ('extra', rows), ('tiny', b'alpha\n'),
+                       ('utf8', 'alpha café βeta abc βé\n'.encode() * count),
+                       ('long', (b'x' * 65536 + b'needle\n') * max(1, count // 1024)),
+                       ('nul', rows.replace(b'\n', b'\0'))]:
+        (folder / name).write_bytes(data)
+
+
+def env(locale, vendor):
+    result = dict(os.environ, LC_ALL=locale)
+    result.pop('POSIXLY_CORRECT', None)
+    result.pop('BSED_MODE', None)
+    if vendor:
+        result['BSED_MODE'] = 'gnu'
+    return result
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(MIB), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def run(exe, case, cwd, validate=False):
+    name, args, data, locale, vendor = case
+    cmd = [exe, *args, data]
+    environ = env(locale, vendor)
+    side = cwd / 'result'
+    if name == 'write':
+        side.unlink(missing_ok=True)
+    if validate:
+        with (cwd / 'out').open('wb') as out:
+            sp.run(cmd, cwd=cwd, env=environ, check=True, timeout=60, stdout=out)
+        return [digest(cwd / 'out'), digest(side) if name == 'write' else None]
+
+    # Collect this child's high-water RSS, not the cumulative RUSAGE_CHILDREN.
+    start = time.perf_counter_ns()
+    with sp.Popen(cmd, cwd=cwd, env=environ, stdout=sp.DEVNULL) as proc:
+        signal.alarm(60)
+        try:
+            _, status, usage = os.wait4(proc.pid, 0)
+            elapsed = time.perf_counter_ns() - start
+            proc.returncode = os.waitstatus_to_exitcode(status)
+        except BaseException:
+            proc.kill()
+            raise
+        finally:
+            signal.alarm(0)
+        if proc.returncode:
+            raise sp.CalledProcessError(proc.returncode, cmd)
+    return {'ns': elapsed, 'rss': usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)}
+
+
+def compare(editors, cases, cwd, rounds, report):
+    rng = random.Random(318)
+    for case in cases:
+        name, _, data, _, vendor = case
+        order = [k for k in editors if not (vendor and k == 'macos')]
+        hashes = {k: run(editors[k], case, cwd, True) for k in order}
+        if len(set(map(tuple, hashes.values()))) != 1:
+            raise ValueError(f'{name}: output or side file differs: {hashes}')
+        size = (cwd / data).stat().st_size
+        row = {'case': case, 'input_bytes': size, 'sha256': hashes[order[0]], 'editors': {}}
+        for k in order:
+            run(editors[k], case, cwd)  # warm-up with the timed sink
+            row['editors'][k] = {'samples': []}
+        for i in range(rounds):
+            if i % 2 == 0:
+                rng.shuffle(order)
+            else:
+                order.reverse()
+            for k in order:
+                row['editors'][k]['samples'].append(run(editors[k], case, cwd))
+        fields = []
+        for k, r in row['editors'].items():
+            ns = statistics.median(s['ns'] for s in r['samples'])
+            r.update(ms=ns / 1e6, mib_s=size / MIB * 1e9 / ns,
+                     rss_mib=statistics.median(s['rss'] for s in r['samples']) / MIB)
+            fields.append(f"{k} {r['ms']:.2f}ms {r['mib_s']:.1f}MiB/s {r['rss_mib']:.1f}MiB")
+        print(f'{name:10s} ' + ' | '.join(fields), flush=True)
+        report['results'][name] = row
+
+
+def build(src, exe, *opts):
+    sp.run(['blood', 'build', '--release', *opts, '-o', exe], cwd=src, check=True)
+    return exe
+
+
+def variants(work, editors):
+    for k, opts in [('opt2', ['--opt', '2']), ('opt3', ['--opt', '3']),
+                    ('thin', ['--lto', 'thin']), ('full', ['--lto', 'full'])]:
+        editors[k] = build(ROOT, work / k, *opts)
+    raw = work / 'profiles'
+    raw.mkdir()
+    training = work / 'training'
+    fixtures(training, 8192)
+    instrumented = build(ROOT, work / 'train', '--pgo', f'generate={raw}')
+    for case in CASES:
+        run(instrumented, case, training)
+    merged = work / 'merged.profdata'
+    tool = ['xcrun', 'llvm-profdata'] if sys.platform == 'darwin' else ['llvm-profdata']
+    sp.run([*tool, 'merge', '-output', merged, raw], check=True)
+    editors['pgo'] = build(ROOT, work / 'pgo', '--pgo', f'use={merged}')
+
+
+def deadline(*_):
+    raise TimeoutError('editor exceeded 60s')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--rows', type=int, default=100000)
+    ap.add_argument('--rounds', type=int, default=6)
+    ap.add_argument('--only', nargs='+', choices=[case[0] for case in CASES])
+    ap.add_argument('--gnu', type=Path, help='existing GNU sed 4.10 binary instead of cached source build')
+    ap.add_argument('--baseline', type=Path, help='existing 0faf318 release executable')
+    ap.add_argument('--variants', action='store_true', help='also evaluate compiler configurations')
+    ap.add_argument('--local', action='store_true', help='compare only baseline and candidate')
+    args = ap.parse_args()
+    if args.rounds < 2 or args.rows < 4 or args.rows % 4:
+        ap.error('need at least two rounds and a positive multiple of four rows')
+    signal.signal(signal.SIGALRM, deadline)
+    dest = ROOT / '.compat/bench'
+    dest.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix='run-', dir=dest))
+    print(out, flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        if args.baseline:
+            baseline = args.baseline.resolve()
+        else:
+            base = work / 'base'
+            base.mkdir()
+            archive = work / 'base.tar'
+            sp.run(['git', 'archive', '-o', archive, BASE], cwd=ROOT, check=True)
+            sp.run(['tar', '-xf', archive, '-C', base], check=True)
+            baseline = build(base, work / 'baseline')
+        editors = {'base': baseline, 'bsed': build(ROOT, work / 'candidate')}
+        if not args.local:
+            if args.gnu:
+                g = args.gnu.resolve()
+            else:
+                cache = ROOT / '.compat/cache'
+                if not (cache / 'gnu/sed-4.10.tar.xz').exists():
+                    ap.error('provide --gnu PATH, prime the cache via just compat --only gnu, or use --local')
+                g = gnu.build(work, cache, out) / 'sed/sed'
+            if not sp.check_output([g, '--version']).splitlines()[0].endswith(b'(GNU sed) 4.10'):
+                ap.error('expected GNU sed 4.10')
+            editors['gnu'] = g
+            if sys.platform == 'darwin':
+                editors['macos'] = Path('/usr/bin/sed')
+        if args.variants:
+            variants(work, editors)
+        data = work / 'data'
+        fixtures(data, args.rows)
+        report = dict(platform=platform.platform(), blood=sp.check_output(['blood', '--version'], text=True).strip(),
+                      revision=sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+                      baseline=BASE, rows=args.rows, rounds=args.rounds,
+                      binaries={k: digest(v) for k, v in editors.items()}, results={})
+        cases = [c for c in CASES if not args.only or c[0] in args.only]
+        try:
+            compare(editors, cases, data, args.rounds, report)
+        finally:
+            (out / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()
