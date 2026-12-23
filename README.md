@@ -4,6 +4,10 @@
 It executes scripts directly and never delegates to another `sed`. By default
 it targets POSIX.1-2024, with opt-in modes for GNU and macOS BSD scripts.
 
+You can [download bsed 0.1.0](https://src.rest/cat/bsed/releases/#v0.1.0) as
+prebuilt arm64 and x86_64 archives for macOS, Linux (glibc 2.29+), and
+experimental Windows.
+
 ## Build and try it
 
 From the repository root with [Blood 0.0.19](docs/install.md):
@@ -53,7 +57,7 @@ See [build and packaging](docs/install.md) for installation, shell completions,
 a local `sed` shim, and safety notes on `-i`, GNU `e`, and `--sandbox`. The full
 reference is [the manual](man/bsed.1) (`man ./man/bsed.1`).
 
-Full tests currently run on macOS only, while Linux and Windows builds remain
-experimental.
+Windows support is experimental. Both the arm64 and x86_64 PE binaries were
+smoke-tested with Windows Python under Wine rather than on native Windows.
 
 [MIT License](LICENSE)

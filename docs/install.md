@@ -42,15 +42,18 @@ Linux and Windows targets).
 
 Current platform status and limits:
 
-- **macOS:** no Apple Developer ID or notarization. Apple Silicon builds are
-  tested natively, and Intel builds run CLI tests under Rosetta.
-- **Linux:** experimental; binaries target glibc 2.29 or newer and have only
-  been cross-linked, not run or tested on Linux.
-- **Windows:** experimental; binaries have only been cross-linked, not run or
-  tested on Windows.
-
-When publishing archives to a forge release, do not upload `dist/SHA256SUMS`
-as an asset; the forge generates its own signed checksum file.
+- **macOS (arm64, x86_64):** Extract the archive and run `bin/bsed`. Builds
+  are not signed with an Apple Developer ID or notarized. The arm64 build
+  passed the full test suite natively; x86_64 passed the CLI suite under
+  Rosetta.
+- **Linux (arm64, x86_64):** Requires glibc 2.29 or newer; extract the archive
+  and run `bin/bsed`. Both architectures passed the CLI suite under Docker
+  Desktop (x86_64 via Rosetta).
+- **Windows (arm64, x86_64, experimental):** Extract the archive and run
+  `bin/bsed.exe`. Both PE binaries were smoke-tested with Windows Python under
+  Wine, not on native Windows; GNU `e` and `s///e` require setting
+  `BSED_SHELL` to a full, drive-qualified path to an existing `sh.exe` (not
+  bundled).
 
 ## Prefix install and removal
 

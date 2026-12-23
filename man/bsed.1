@@ -558,6 +558,7 @@ GNU: execute
 with
 .Pa /bin/sh
 .Fl c
+.Pq Ev BSED_SHELL No on Windows
 and copy its output to the stream.
 With no argument, execute the pattern space and replace it with the command's
 output.
@@ -674,6 +675,7 @@ runs to the end of the line.
 GNU: execute the resulting pattern space with
 .Pa /bin/sh
 .Fl c
+.Pq Ev BSED_SHELL No on Windows
 when a substitution was made and replace the pattern space with the output.
 Blocked by
 .Fl Fl sandbox .
@@ -773,6 +775,33 @@ when no leading
 .Fl Fl mode Ns = Ns Ar mode
 is given.
 An invalid value is an error.
+.It Ev BSED_SHELL
+Windows only.
+Full, drive-qualified path to an existing, trusted POSIX
+.Pa sh.exe ,
+such as
+.Pa "C:\eProgram Files\eGit\ebin\esh.exe" ,
+required by GNU
+.Ic e
+and
+.Ic s///e .
+No shell is bundled, and
+.Nm
+never falls back to
+.Pa cmd.exe
+or searches
+.Ev PATH .
+Without a valid path, both commands are rejected before opening input data
+or write destinations.
+Because these commands can execute input data as code, trust both the
+script and its input;
+.Fl Fl sandbox
+rejects both even when
+.Ev BSED_SHELL
+is set.
+Ignored on Unix, which invokes
+.Pa /bin/sh
+.Fl c .
 .It Ev POSIXLY_CORRECT
 In GNU mode, stops option permutation at the first operand and disables
 automatic printing of the old pattern space when
@@ -947,26 +976,14 @@ or
 .Ev BSED_MODE ,
 never auto-detected.
 .Pp
-Windows support is experimental; binaries have only been cross-linked and have
-not yet been run or tested on Windows.
-On Windows,
-.Nm
-uses native file handling, and Unix permission and owner bit semantics do not
-carry over.
-In-place editing
-.Pq Fl i
-requires host filesystem support for handle-relative operations, stable file
-identity, and hard links for backups.
-GNU shell evaluation via
-.Ql e
-and
-.Ql s///e
-is rejected before any side effects because
-.Pa /bin/sh
-is not a Windows interface;
-.Nm
-never implicitly launches
-.Ql cmd.exe .
+Windows support is experimental and has only been smoke-tested under Wine,
+not on native Windows.
+Unix file permissions and ownership semantics do not carry over.
+In-place editing with
+.Fl i
+requires stable file identity and handle-relative operations, and
+.Fl i
+backups require hard links.
 .Sh SEE ALSO
 .Xr sed 1 ,
 .Xr re_format 7
@@ -983,6 +1000,7 @@ and
 Both run
 .Pa /bin/sh
 .Fl c
+.Pq Ev BSED_SHELL No on Windows
 with the caller's privileges and may execute text derived from input data.
 Use them only with trusted scripts and trusted input.
 Embedded NUL bytes in executed commands are rejected.

@@ -44,15 +44,25 @@ details.
 
 ## Windows
 
-Windows builds are experimental and have not yet been run or tested on Windows
-(full test coverage is currently macOS-only).
+Windows support is experimental. Both the arm64 and x86_64 PE binaries were
+smoke-tested with Windows Python under Wine rather than on native Windows. To
+run the portable smoke suite yourself, invoke `python tests/cli/portable.py
+path/to/bsed.exe`, optionally passing an absolute path to a POSIX `sh.exe` as
+a second argument to exercise GNU shell evaluation (both architectures were
+checked this way with BusyBox-w32 `sh.exe`).
 
-`bsed` uses native Windows file handling, and Unix permission and owner bit
-semantics do not carry over. In-place editing (`-i`) requires host filesystem
-support for handle-relative operations, stable file identity, and hard links
-for backups. GNU shell evaluation (`e` and `s///e`) is rejected before any
-side effects because POSIX `/bin/sh` is not a Windows interface; `bsed` never
-implicitly launches `cmd.exe`.
+Unix file permissions and ownership semantics do not carry over on Windows.
+In-place editing (`-i`) requires stable file identity and handle-relative
+operations, and `-i` backups require hard links.
+
+GNU `e` and `s///e` have no default shell on Windows, and no shell is bundled.
+Set `BSED_SHELL` to the full, drive-qualified path of an existing, trusted
+POSIX `sh.exe` (for example, `C:\Program Files\Git\bin\sh.exe`); `bsed` never
+falls back to `cmd.exe` or searches `PATH`, and rejects both commands before
+opening input data or write destinations if `BSED_SHELL` is unset or invalid.
+Because `e` and `s///e` can execute input data as code, trust both the script
+and its input; `--sandbox` rejects both commands even when `BSED_SHELL` is
+set. On Unix, `bsed` runs `/bin/sh -c` and ignores `BSED_SHELL`.
 
 ## Upstream test results
 
