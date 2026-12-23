@@ -41,6 +41,31 @@ check global       'aaaaa\n'      'bba\n'         's/aa/b/g'
 check remove       'abc\n'        'ac\n'          's/b//'
 check no-recursion 'ab\n'         'aab\n'         's/a/aa/g'
 check selected     'aa\naa\n'     'aa\nxx\n'      '$s/a/x/g'
+
+check sequence     'a\n'          'a\nb\n'        -n 'p;s/a/b/;p'
+check newline      'a\nb\n'       'x\nb\n'        -n '1s/a/x/
+p'
+check semi-repl    'oldold\n'     'n;wn;w\n'      -n 's/old/n;w/g;p'
+check delete-rest  'a\nb\nc\n'    'a\nc\n'        -n '2d;p'
+check quit-rest    'a\nb\nc\n'    'x\nb\n'        '2q
+s/a/x/
+s/b/y/'
+check print-quit   'a\nb\nc\n'    'a\nb\n'        -n 'p;2q'
+
+check range        'a\nb\nc\nd\n' 'b\nc\n'        -n '2,3p'
+check range-equal  'a\nb\nc\n'    'b\n'           -n '2,2p'
+check range-back   'a\nb\nc\n'    'a\nc\n'        '2,1d'
+check range-last   'a\nb\nc\n'    'b\nc\n'        -n '2,$p'
+check overlap      'a\na\na\n'    'x\ny\na\n'     '1,2s/a/x/;2,$s/x/y/'
+
+check empty-hold   'a\n'          '\n'            g
+check restore      'a\nb\n'       'a\na\n'        '1h;2g'
+check hold-append  'a\nb\n'       '\na\nb\n'      -n 'H;$g;$p'
+check append-hold  'a\nb\nc\n'    'a\nb\na\nc\na\n' '1h;2,$G'
+check exchange     'a\nb\nc\n'    '\na\nb\n'      x
+check hold-delete  'a\nb\nc\n'    'b\n'           '1,2h;1,2d;g'
+check swap-print   'a\n'          'x\na\n'        'h;s/a/x/;p;x'
+
 check binary       '\0377a\n'     '\0377b\n'      's/a/b/'
 check unterminated 'a\nb'         'a\nb'          ''
 check final-print  'a\nb'         'b'             -n '$p'

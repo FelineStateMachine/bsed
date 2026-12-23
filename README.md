@@ -7,27 +7,37 @@ initial subset of `sed`, not a drop-in replacement.
 blood build -o bsed
 printf 'red red\nblue\n' | ./bsed 's/red/green/g'
 printf 'first\nlast\n' | ./bsed -n '$p'
+printf 'a\nb\nc\n' | ./bsed -n '1h;2,$G;2,$p'
 ```
 
 ## What works
 
 `bsed [-n] SCRIPT` reads standard input. By default it prints each line after
-editing. `-n` disables that automatic print. A script is currently empty (no
-edits) or a single command:
+editing. `-n` disables that automatic print. Separate commands with semicolons
+or newlines. An empty script makes no edits.
 
 | Command | Effect |
 | --- | --- |
 | `p` | Print the line explicitly, even under `-n`. |
 | `d` | Skip the rest of the cycle, including automatic printing. |
 | `q` | Finish this cycle and exit. |
+| `h`, `H` | Copy or append pattern space to hold space. |
+| `g`, `G` | Copy or append hold space to pattern space. |
+| `x` | Exchange pattern and hold spaces. |
 | `s/old/new/` | Replace the first literal occurrence; append `g` for all. |
 
-Prefix a command with a positive line number or `$` for the last line.
-For example, `2q` prints at most two lines. Input is handled as bytes, and
-an unterminated final line stays unterminated on automatic output.
+Each line starts in pattern space. Hold space starts empty and persists
+between lines. `H` and `G` insert a newline before the appended text.
 
-Regular expressions, replacement expansions, ranges, multiple commands, and
-file arguments are not supported yet.
+Prefix a command with a positive line number, `$` (the last line), or an
+inclusive range like `2,5` or `3,$`. The `q` command takes at most one
+address. For example, `2q` prints at most two lines. Input is handled as
+bytes. On unterminated input, printing and quitting follow GNU sed 4.10:
+ordinary output preserves the missing newline, but `q` finishes a pending
+output line.
+
+Regular expressions, replacement expansions, and file arguments are not
+supported yet.
 
 ## Development
 

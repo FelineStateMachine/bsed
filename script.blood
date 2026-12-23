@@ -5,6 +5,8 @@ priv enum Address {
     All
     Number(u64)
     Last
+    Range(u64, u64)
+    ThroughLast(u64)
 }
 
 priv enum Command {
@@ -13,58 +15,155 @@ priv enum Command {
     Delete
     Quit
     Substitute(str, str, bool)
+    Hold
+    HoldAppend
+    Get
+    GetAppend
+    Exchange
 }
 
-priv struct Script {
+priv struct Step {
     address: Address
     command: Command
 }
 
-// Until a regex engine is in place, reject metacharacters rather than
-// silently treating a regular expression as literal text.
-priv fn substitution(text: str) -> Option<Command> {
-    let parts = text.split("/")
-    if parts.len() != 4 || parts[0] != "s" || parts[1].is_empty() { return .None }
-    if parts[3] != "" && parts[3] != "g" { return .None }
-    for token in [".", "[", "*", "^", "$", "\\", "\n"] {
-        if parts[1].contains(token) { return .None }
+priv struct Script {
+    steps: Vec<Step>
+    needs_last: bool
+}
+
+priv fn blanks(text: str, mut at: u64) {
+    while at < text.len() {
+        let b = text.byte(at)
+        if b != ' ' && b != '\t' && b != '\r' { break }
+        at += 1
     }
-    if parts[2].contains("&") || parts[2].contains("\\") { return .None }
-    .Some(.Substitute(parts[1].clone(), parts[2].clone(), parts[3] == "g"))
+}
+
+priv fn number(text: str, mut at: u64) -> u64 {
+    let start = at
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        at += 1
+    }
+    std.num.parse_u64(text[start..at]) ?? 0
+}
+
+priv fn parse_address(text: str, mut at: u64) -> Option<Address> {
+    if text.byte(at) == '$' {
+        at += 1
+        return .Some(.Last)
+    }
+    if text.byte(at) < '0' || text.byte(at) > '9' { return .Some(.All) }
+    let first = number(text, mut at)
+    if first == 0 { return .None }
+    blanks(text, mut at)
+    if at == text.len() || text.byte(at) != ',' { return .Some(.Number(first)) }
+    at += 1
+    blanks(text, mut at)
+    if at < text.len() && text.byte(at) == '$' {
+        at += 1
+        return .Some(.ThroughLast(first))
+    }
+    let last = number(text, mut at)
+    if last == 0 { return .None }
+    .Some(.Range(first, last))
+}
+
+// Read both slash-delimited fields before looking for command separators.
+priv fn substitution(text: str, mut at: u64) -> Option<Command> {
+    if at == text.len() || text.byte(at) != '/' { return .None }
+    let middle = text.find_from("/", at + 1) ?? text.len()
+    if middle == text.len() || middle == at + 1 { return .None }
+    let end = text.find_from("/", middle + 1) ?? text.len()
+    if end == text.len() { return .None }
+    let old = text[at + 1..middle]
+    let replacement = text[middle + 1..end]
+    // Reject unsupported regex metacharacters and replacement expansions.
+    for token in [".", "[", "*", "^", "$", "\\", "\n"] {
+        if old.contains(token) { return .None }
+    }
+    if replacement.contains("&") || replacement.contains("\\") || replacement.contains("\n") { return .None }
+    at = end + 1
+    let global = at < text.len() && text.byte(at) == 'g'
+    if global { at += 1 }
+    .Some(.Substitute(old.clone(), replacement.clone(), global))
 }
 
 priv fn parse(text: str) -> Option<Script> {
-    if text.is_empty() { return .Some(Script { address: .All, command: .Empty }) }
-    let start: u64 = 0
-    let address: Address = .All
-    if text.starts_with("$") {
-        address = .Last
-        start = 1
-    } else {
-        while start < text.len() && text.byte(start) >= '0' && text.byte(start) <= '9' {
-            start += 1
+    let steps: Vec<Step> = []
+    let needs_last = false
+    let at: u64 = 0
+    loop {
+        blanks(text, mut at)
+        if at == text.len() { break }
+        if text.byte(at) == ';' || text.byte(at) == '\n' {
+            at += 1
+            continue
         }
-        if start > 0 {
-            let number = std.num.parse_u64(text[..start]) ?? 0
-            if number == 0 { return .None }
-            address = .Number(number)
+        let .Some(address) = parse_address(text, mut at) else { return .None }
+        if address is .Last { needs_last = true }
+        blanks(text, mut at)
+        if at == text.len() { return .None }
+        let op = text.byte(at)
+        at += 1
+        if op == 'q' && (address is .Range(_, _) | .ThroughLast(_)) { return .None }
+        let command: Command = match op {
+            'p' => .Print,
+            'd' => .Delete,
+            'q' => .Quit,
+            'h' => .Hold,
+            'H' => .HoldAppend,
+            'g' => .Get,
+            'G' => .GetAppend,
+            'x' => .Exchange,
+            's' => {
+                let .Some(sub) = substitution(text, mut at) else { return .None }
+                sub
+            },
+            _ => return .None,
         }
+        steps.push(Step { address, command })
+        blanks(text, mut at)
+        if at < text.len() && text.byte(at) != ';' && text.byte(at) != '\n' { return .None }
     }
-    let rest = text[start..].clone()
-    let command: Command = match rest {
-        "p" => .Print,
-        "d" => .Delete,
-        "q" => .Quit,
-        _ => {
-            let .Some(sub) = substitution(rest) else { return .None }
-            sub
-        },
-    }
-    .Some(Script { address, command })
+    .Some(Script { steps, needs_last })
 }
 
-test "reject invalid addresses and unsupported patterns" {
-    for text in ["0p", "1", "2,5d", "s//x/", "s/a*/x/", "s/a/b/i", "s/a/&/"] {
+test "skip empty commands and parse hold operations in order" {
+    let .Some(empty) = parse(" ;\t\n;; ") else { assert false; return }
+    assert empty.steps.is_empty()
+    let .Some(script) = parse(" h ; H;;\n g\t;G\r\n x;") else { assert false; return }
+    assert script.steps.len() == 5
+    assert script.steps[0].command is .Hold
+    assert script.steps[1].command is .HoldAppend
+    assert script.steps[2].command is .Get
+    assert script.steps[3].command is .GetAppend
+    assert script.steps[4].command is .Exchange
+}
+
+test "only a standalone last address requires lookahead" {
+    let .Some(script) = parse("2 , 5 d; 3,$ p") else { assert false; return }
+    assert !script.needs_last
+    assert script.steps[0].address is .Range(2, 5)
+    assert script.steps[1].address is .ThroughLast(3)
+    let .Some(last) = parse("h; $ x; p") else { assert false; return }
+    assert last.needs_last
+    assert last.steps[1].address is .Last
+}
+
+test "semicolons inside substitutions are literal" {
+    let .Some(script) = parse("2s/a;b/; /g;p") else { assert false; return }
+    assert script.steps.len() == 2
+    assert script.steps[0].address is .Number(2)
+    assert script.steps[0].command is .Substitute("a;b", "; ", true)
+    assert script.steps[1].command is .Print
+    let .Some(remove) = parse("s/é//") else { assert false; return }
+    assert remove.steps[0].command is .Substitute("é", "", false)
+}
+
+test "reject invalid addresses, commands and unsupported patterns" {
+    for text in ["0p", "18446744073709551616p", "1", "2,0d", "1,2q", "2,$$q", "2,p", "$,3p", "1,2,3p", "1;d", "2\np", "p d", "ph", "p;z",
+                 "s//x/", "s/a*/x/", "s/a/b/i", "s/a/&/", "s/a/b\nc/", "s/a/b", "s/a/b/gp"] {
         assert parse(text) is .None
     }
 }

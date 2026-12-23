@@ -1,50 +1,11 @@
 namespace bsed
 
-priv fn replace(line: [u8], old: str, replacement: str, global: bool, mut out: std.bytes.Bytes) {
-    let at: u64 = 0
-    while at < line.len() {
-        let hit = std.bytes.find(line, at, line.len(), old)
-        if hit == line.len() { break }
-        out.push_bytes(line[at..hit])
-        out.push_str(replacement)
-        at = hit + old.len()
-        if !global { break }
-    }
-    out.push_bytes(line[at..])
-}
-
-// The line includes its LF, if any. Return true to stop reading input.
-priv fn cycle(script: Script, quiet: bool, number: u64, last: bool, line: [u8], mut out: std.bytes.Bytes) -> bool {
-    let selected = match script.address {
-        .All => true,
-        .Number(n) => n == number,
-        .Last => last,
-    }
-    if selected {
-        match script.command {
-            .Empty => {},
-            .Print => {
-                out.push_bytes(line)
-                if !quiet && line[line.len() - 1] != '\n' { out.push_byte('\n') }
-            },
-            .Delete => return false,
-            .Quit => {
-                if !quiet { out.push_bytes(line) }
-                return true
-            },
-            .Substitute(old, replacement, global) => {
-                if !quiet { replace(line, old, replacement, global, mut out) }
-                return false
-            },
-        }
-    }
-    if !quiet { out.push_bytes(line) }
-    false
-}
-
 priv fn run(script: Script, quiet: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let input = std.bytes.Bytes.new()
-    let out = std.bytes.Bytes.new()
+    let out = Output { data: std.bytes.Bytes.new() }
+    let pattern = Space { data: std.bytes.Bytes.new() }
+    let hold = Space { data: std.bytes.Bytes.new() }
+    let scratch = std.bytes.Bytes.new()
     let number: u64 = 0
     let scanned: u64 = 0
     loop {
@@ -57,18 +18,27 @@ priv fn run(script: Script, quiet: bool) needs { std.sys.Stdio } fails { std.sys
             if end == bytes.len() && !eof { break }
             let next = if end < bytes.len() { end + 1 } else { end }
             // Only '$' needs lookahead. In particular, '1q' must not wait for EOF.
-            if !eof && next == bytes.len() && script.address is .Last { break }
+            if !eof && next == bytes.len() && needs_lookahead(script, number + 1) { break }
             number += 1
-            if cycle(script, quiet, number, eof && next == bytes.len(), bytes[start..next], mut out) {
-                std.sys.Stdio.write_out(out)?
+            pattern.data.clear()
+            pattern.data.push_bytes(bytes[start..end])
+            pattern.terminated = end < bytes.len()
+            if cycle(script, quiet, number, eof && next == bytes.len(),
+                     mut pattern, mut hold, mut scratch, mut out) {
+                std.sys.Stdio.write_out(out.data)?
                 return
+            }
+            // A tiny input line can print a very large hold space.
+            if out.data.len() >= 65536 {
+                std.sys.Stdio.write_out(out.data)?
+                out.data.clear()
             }
             start = next
             scanned = next
         }
-        if !out.is_empty() { std.sys.Stdio.write_out(out)? }
+        if !out.data.is_empty() { std.sys.Stdio.write_out(out.data)? }
         if eof { return }
-        out.clear()
+        out.data.clear()
         input.consume(start)
         scanned -= start
     }
