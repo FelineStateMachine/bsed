@@ -73,8 +73,8 @@ priv fn cli_options(utf8: bool) -> Option<Options> needs { std.sys.Stdio, std.sy
         if !std.bytes.is_valid_utf8(arg) { break true }
     } else { false })
     let args = if utf8 && !malformed {
-        let text: Vec<str> = []
-        for arg in raw { text.push(arg.to_str() ?? return .None) }
+        let text: Vec<str> = Vec.with_capacity<str>(raw.len())
+        for arg in move raw { text.push(arg.into_str() ?? return .None) }
         text
     } else { encoded_args(raw) }
     let posix_env = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
@@ -385,27 +385,28 @@ priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_e
         std.sys.Stdio.eprintln("bsed: -i requires at least one input file")
         return .None
     }
-    let text = try { std.bytes.to_str(script)? } catch {
-        std.Malformed { at } => {
-            if !(opts.dialect is .Gnu) {
-                invalid_encoding(sources, script, at)
-                return .None
-            }
-            // Keep malformed script bytes losslessly, without changing the
-            // locale used to read data, match valid regexes or open paths.
-            opts.raw_script = true
-            let encoded = ""
-            let pos: u64 = 0
-            for unit in mut sources {
-                while pos < unit.start { encoded.push("\n"); pos += 1 }
-                unit.start = encoded.len()
-                encoded.push(encode_bytes(script.view_range(pos, unit.end)))
-                pos = unit.end
-                unit.end = encoded.len()
-            }
-            encoded
-        },
+    let invalid = try { std.bytes.validate_utf8(script.view_of())?; Option<u64>.None } catch {
+        std.Malformed { at } => Option<u64>.Some(at),
     }
+    let text = if invalid is .Some(at) {
+        if !(opts.dialect is .Gnu) {
+            invalid_encoding(sources, script, at)
+            return .None
+        }
+        // Keep malformed script bytes losslessly, without changing the
+        // locale used to read data, match valid regexes or open paths.
+        opts.raw_script = true
+        let encoded = ""
+        let pos: u64 = 0
+        for unit in mut sources {
+            while pos < unit.start { encoded.push("\n"); pos += 1 }
+            unit.start = encoded.len()
+            encoded.push(encode_bytes(script.view_range(pos, unit.end)))
+            pos = unit.end
+            unit.end = encoded.len()
+        }
+        encoded
+    } else { script.into_str() ?? return .None }
     if (!has_script || dialect is .Posix) && text.starts_with("#n") { opts.quiet = true }
     opts.script = text
     opts.sources = sources

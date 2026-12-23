@@ -502,7 +502,8 @@ priv fn parse(text: str) -> Option<Script> {
 }
 
 priv fn parse_cli_script(opts: Options, utf8: bool) -> Option<Script> needs { std.sys.Stdio, std.sys.Env } {
-    let ctx = ParseContext { raw_script: opts.raw_script, strict: opts.gnu_cli && opts.dialect is .Posix, sources: opts.sources.clone() }
+    let strict = opts.gnu_cli && opts.dialect is .Posix
+    let ctx = ParseContext { raw_script: opts.raw_script, strict, sources: if strict { opts.sources.clone() } else { [] } }
     try {
         let script = parse_program(opts.script, utf8 && !opts.raw_script, opts.dialect, mut ctx)?
         emit_warnings(ctx)

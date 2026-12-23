@@ -5,8 +5,9 @@ namespace bsed
 priv fn utf8_locale() -> bool needs { std.sys.Env } {
     let locale = std.sys.Env.var_non_empty("LC_ALL") ?? std.sys.Env.var_non_empty("LC_CTYPE") ?? std.sys.Env.var("LANG") ?? ""
     let end = std.bytes.find_byte(locale, 0, locale.len(), '@')
-    let lower = std.text.ascii_lower_str(locale[..end].clone())
-    lower.ends_with(".utf-8") || lower.ends_with(".utf8") || lower == "utf-8" || lower == "utf8"
+    let start = if std.bytes.rfind_byte(locale[..end], '.') is .Some(dot) { dot + 1 } else { 0 }
+    std.bytes.eq_ignore_ascii_case(locale, start, end, "utf-8") ||
+        std.bytes.eq_ignore_ascii_case(locale, start, end, "utf8")
 }
 
 // Use the same pinned Unicode data as the regex engine. Display width is
