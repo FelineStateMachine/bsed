@@ -1,8 +1,12 @@
 # Performance
 
-These measurements come from source builds compiled with Blood 0.0.19, not the
-prebuilt release downloads. Across 21 synthetic streaming workloads at
-200,000 rows, `bsed` finished ahead of GNU sed 4.10 on both Apple Silicon macOS
+All measurements come from source builds compiled with Blood 0.0.19 rather than
+prebuilt release downloads: the throughput, short-input, and footprint tables
+are 0.1.1-era source measurements, while the fallback tail and allocation
+results reflect the current source build.
+
+Across 21 synthetic streaming workloads at 200,000 rows,
+`bsed` finished ahead of GNU sed 4.10 on both Apple Silicon macOS
 and x86-64 Linux, and ahead of macOS `/usr/bin/sed` on all 17 shared workloads.
 `bsed` loses on most short-input launch benchmarks, produces much larger binaries,
 and uses more peak RSS on macOS. Synthetic fixtures do not prove universal speed
@@ -90,6 +94,50 @@ Footprint also favors the smaller C binaries:
 - **Linux RSS:** Omitted because `wait4` peak RSS on Linux can include the Python
   launcher's high-water mark, making per-child RSS unreliable.
 
+## Fallback tail latency (p95 ms)
+
+Real inputs mix ordinary lines with occasional malformed UTF-8, non-ASCII text,
+or long near-misses. This suite checks whether an early outlier slows the rest
+of a file, using the same native hosts and candidate build methods as the
+throughput section (not identical revisions) with no vendor runs.
+
+Each case runs 24,000 rows for 200 interleaved process invocations per binary,
+with separate SHA-256 output parity against the published `bsed` 0.1.1 binary
+on each platform. Values are nearest-rank p95 whole-process wall times (190th
+sorted run, covering launch and I/O, not per-line times; p95 needs at least 100
+rounds):
+
+| Workload | macOS p95 (ms) | Linux p95 (ms) |
+| --- | ---: | ---: |
+| `scalar-first` | 4.52 | 7.02 |
+| `scalar-last` | 4.42 | 6.85 |
+| `scalar-burst` | 4.46 | 6.88 |
+| `suffix-first` | 7.46 | 12.07 |
+| `suffix-last` | 7.48 | 12.15 |
+| `suffix-burst` | 7.46 | 12.06 |
+| `choice-first` | 4.58 | 6.14 |
+| `choice-last` | 4.21 | 6.31 |
+| `choice-burst` | 20.17 | 43.51 |
+| `mixed` | 5.38 | 7.80 |
+| `mixed-alt` | 5.26 | 7.89 |
+
+- `scalar-*` runs `utf8-ere` with a malformed `0xff` byte; `suffix-*`
+  (`-E 's/([a-z]+)ing:/<\1>/g'`) and `choice-*`
+  (`-E 's/(user|service).*:([0-9])/\2=\1/g'`) run `C`-locale captures whose long
+  near-misses exhaust the VM budget. `*-first` and `*-last` reorder the same
+  bytes; `*-burst` replaces row 1 and every 256th row after (not a same-size
+  file).
+- `mixed` and `mixed-alt` run `ere` and `ere-alt` under `en_US.UTF-8`, swapping
+  `café` for `event` every 100 rows from row 1.
+
+`*-first` and `*-last` stay close here, while repeated `choice` near-misses
+remain expensive even when the fast path recovers. On Linux, substitute
+`python3 -B tests/bench.py --candidate /path/to/bsed` for `just bench`:
+
+```sh
+just bench --local --tail --baseline /path/to/bsed-0.1.1 --rows 24000 --rounds 200
+```
+
 ## Workloads and fixtures
 
 `startup` and the first 17 throughput workloads run in POSIX mode (`BSED_MODE` and
@@ -131,18 +179,27 @@ Compiled regexes dispatch to one of five matching paths, alongside fast paths fo
   Case-sensitive, single-line patterns of 1–64 ASCII non-NUL bytes with no regex
   operators search eligible input directly with `std.bytes.find`.
 - **Straight-line byte VM (`ere`, `ere-alt`, `range`):** Case-sensitive,
-  single-line, single-byte (`C`-locale) patterns without backreferences, repeated
-  groups, locale classes, or ambiguous adjacent variable-length terms can compile
-  to a straight-line byte VM. Besides plain sequences (`ere`, `range`), it handles
-  patterns starting with captured literal alternatives (up to 8 branches) followed
-  by a straight-line suffix (`ere-alt`), resolving earliest start, longest end,
-  and branch order on ties under a shared work budget. It extracts match spans and
-  subgroup captures in one pass, promoting the expression once to `pkg/regex`'s
-  linear engine if a pathological near-miss exhausts the budget.
-- **UTF-8 scalar matcher (`utf8-ere`):** Valid UTF-8 records matched
-  against a narrow subset of flat, equal-scalar-width ERE groups built from
-  literals, dots, and alternation run through a single capture pass after
-  UTF-8 validation. Malformed records switch to the general matcher.
+  single-line, single-byte (`C`-locale) patterns without backreferences,
+  repeated groups, locale classes, or ambiguous adjacent variable-length terms
+  can compile to a straight-line byte VM. It handles plain sequences (`ere`,
+  `range`) and patterns starting with captured literal alternatives (up to 8
+  branches) followed by a straight-line suffix (`ere-alt`), resolving earliest
+  start, longest end, and branch order on ties under a shared work budget to
+  extract match spans and subgroup captures in one pass. Under UTF-8, eligible
+  case-sensitive ASCII ERE patterns that need capture extraction (plain
+  sequences or leading literal choices, without backreferences, as in `mixed`
+  and `mixed-alt`) can use this byte VM on all-ASCII subjects while retaining a
+  general Unicode matcher for others. After a work-budget overrun, the VM
+  retains its fast plan, caches the `pkg/regex` linear fallback, retries from
+  the original offset, and stays linear for the remainder of that substitution;
+  per pattern, it defers new fast-path probes for the next 256 subjects of at
+  least half the triggering length (rounded down), while shorter subjects can
+  still use the fast path without decrementing that count.
+- **UTF-8 scalar matcher (`utf8-ere`):** Valid UTF-8 records matched against a
+  narrow subset of flat, equal-scalar-width ERE groups built from literals,
+  dots, and alternation run through a single capture pass after UTF-8
+  validation. Malformed UTF-8 falls back to the general matcher only on the
+  affected subject, leaving subsequent valid subjects on the scalar path.
 - **`pkg/regex` linear engine + anchored second-pass captures (`ere-branch`,
   `utf8-branch`):** These variable-length alternatives use `pkg/regex`'s general
   linear matcher to find the leftmost-longest match span. If a script never
@@ -173,15 +230,15 @@ buffer copies at 65,536 and 131,072 rows (`long`: 64 and 128 records):
 | `delete` | 17 | 67,728 | 0 |
 | `sub` | 36 | 330,856 | 0 |
 | `miss` | 35 | 330,784 | 0 |
-| `ere` | 45 | 332,760 | 0 |
-| `ere-alt` | 52 | 335,168 | 0 |
+| `ere` | 46 | 333,152 | 0 |
+| `ere-alt` | 53 | 335,560 | 0 |
 | `ere-branch` | 350 | 423,298 | 49 |
-| `utf8-ere` | 39 | 332,744 | 0 |
-| `utf8-branch` | 233 | 421,776 | 15 |
+| `utf8-ere` | 40 | 333,136 | 0 |
+| `utf8-branch` | 234 | 421,808 | 15 |
 | `backref` | 40 | 200,816 | 0 |
 | `hold` | 39 | 265,760 | 0 |
 | `exchange` | 36 | 340,392 | 0 |
-| `range` | 42 | 200,808 | 0 |
+| `range` | 43 | 201,200 | 0 |
 | `translate` | 32 | 331,512 | 0 |
 | `ascii-y` | 26 | 331,136 | 0 |
 | `unicode` | 32 | 331,560 | 0 |
@@ -190,25 +247,33 @@ buffer copies at 65,536 and 131,072 rows (`long`: 64 and 128 records):
 | `nul` | 39 | 199,704 | 0 |
 | `read` | 42 | 397,216 | 0 |
 | `write` | 39 | 330,864 | 0 |
+| `scalar-burst` | 219 | 418,588 | 11 |
+| `suffix-burst` | 218 | 279,402 | 22 |
+| `choice-burst` | 274 | 308,352 | 26 |
+| `mixed` | 221 | 399,402 | 14 |
+| `mixed-alt` | 340 | 425,288 | 44 |
 
-Every one of the 21 cases reports the exact same
-`(allocations, cumulative bytes, buffer copies)` triple at both input sizes.
-Nineteen workloads report zero buffer copies; `ere-branch` and `utf8-branch` have
-higher one-time compilation ceilings because compiling `pkg/regex`'s general
-linear matcher and capture machine accounts for the extra allocations and buffer
-copies. Identical triples across two row counts do not guarantee constant memory
-universally: longer individual records, accumulating commands (`H`, `N`), or other
-patterns still grow buffers.
+All 26 cases—the original 21 workloads plus the three `*-burst` cases, `mixed`,
+and `mixed-alt`—report the exact same
+`(allocations, cumulative bytes, buffer copies)` triple when doubling the row
+count. Nineteen workloads report zero buffer copies; the remaining seven
+(`ere-branch`, `utf8-branch`, the three `*-burst` cases, `mixed`, and
+`mixed-alt`) compile general `pkg/regex` machines, which accounts for their
+one-time allocations and buffer copies. Identical triples across two row counts
+do not guarantee constant memory universally: longer individual records,
+accumulating commands (`H`, `N`), or other patterns still grow buffers.
 
 ## Reproducing the measurements
 
-The [harness](../tests/bench.py) verifies exit status and SHA-256 parity on stdout
-and side files, runs one warmup, and records median wall time (startup, script
-compilation, I/O, and exit) on warm local files. Rounds execute in pairs using a
-seeded shuffled editor order followed by its reverse. Timed stdout goes to
-`/dev/null` (`write` creates a regular file without `fsync`). Both measurement
-runs reported above also passed `--baseline PATH` (an extra `bsed` control omitted
-from the tables).
+The [harness](../tests/bench.py) verifies exit status and SHA-256 parity on
+stdout and side files, runs one warmup, and records median wall time (startup,
+script compilation, I/O, and exit) on warm local files, adding nearest-rank p95
+when run with at least 100 rounds. Rounds execute in pairs using a seeded
+shuffled order across the configured binaries followed by its reverse. Timed
+stdout goes to `/dev/null` (`write` creates a regular file without `fsync`).
+The 0.1.1-era throughput and short-input runs above also passed
+`--baseline PATH` as an extra `bsed` control omitted from those tables, while
+the tail suite runs with `--local` and no vendor editors.
 
 On macOS, after [setup](install.md), run from the repository root with an
 `en_US.UTF-8` locale and an existing GNU sed 4.10 binary:
