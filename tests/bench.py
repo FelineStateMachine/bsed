@@ -47,6 +47,44 @@ CASES = [
 ]
 
 
+# Put the same exceptional record first or last. Only its position changes:
+# a slow first record must not make all subsequent records slow.
+TAIL = []
+for prefix, script, locale in [
+    ('scalar', r's/(é|β)(.)/\2\1/g', UTF8),
+    ('suffix', r's/([a-z]+)ing:/<\1>/g', 'C'),
+    ('choice', r's/(user|service).*:([0-9])/\2=\1/g', 'C'),
+]:
+    for order in ('first', 'last', 'burst'):
+        name = f'{prefix}-{order}'
+        TAIL.append((name, ['-E', script], name, locale, False))
+TAIL.extend([
+    ('mixed', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'], 'mixed', UTF8, False),
+    ('mixed-alt', ['-E', r's/(alpha|beta):([0-9]+)/\2=\1/g'], 'mixed', UTF8, False),
+])
+
+
+def tail_fixtures(folder, count):
+    for prefix, row, outlier in [
+        ('scalar', 'alpha café βeta abc βé\n'.encode(), b'\xff invalid byte\n'),
+        ('suffix', b'reading: writing: matching:\n', b'a' * 4096 + b'ingx:\n'),
+        ('choice', b'user id:7 service id:4\n', b'user ' * 1024 + b':x\n'),
+    ]:
+        bulk = row * (count - 1)
+        (folder / f'{prefix}-first').write_bytes(outlier + bulk)
+        (folder / f'{prefix}-last').write_bytes(bulk + outlier)
+        # A near miss every 256 records exercises repeated fallback and
+        # makes an unbounded retry-on-every-record policy visible.
+        blocks, rest = divmod(count, 256)
+        burst = (outlier + row * 255) * blocks
+        if rest:
+            burst += outlier + row * (rest - 1)
+        (folder / f'{prefix}-burst').write_bytes(burst)
+    with (folder / 'mixed').open('wb') as f:
+        for i in range(count):
+            f.write(('café' if i % 100 == 0 else 'event').encode() + b' beta:123 alpha:42\n')
+
+
 def fixtures(folder, count):
     folder.mkdir(exist_ok=True)
     rows = b''.join(tag + b' alpha abc abc beta:123 alpha:42\n'
@@ -111,6 +149,14 @@ def run(exe, case, cwd, validate=False):
     return sample
 
 
+def p95_ns(samples):
+    # Nearest rank. Do not advertise the maximum of a handful of samples
+    # as tail latency: only report p95 with at least 100 observations.
+    if len(samples) < 100:
+        return None
+    return sorted(s['ns'] for s in samples)[(95 * len(samples) - 1) // 100]
+
+
 def compare(editors, cases, cwd, rounds, report):
     rng = random.Random(318)
     for case in cases:
@@ -136,6 +182,10 @@ def compare(editors, cases, cwd, rounds, report):
             ns = statistics.median(s['ns'] for s in r['samples'])
             r.update(ms=ns / 1e6, mib_s=size / MIB * 1e9 / ns)
             field = f"{k} {r['ms']:.2f}ms {r['mib_s']:.1f}MiB/s"
+            p95 = p95_ns(r['samples'])
+            if p95 is not None:
+                r['p95_ms'] = p95 / 1e6
+                field += f" p95={r['p95_ms']:.2f}ms"
             if 'rss' in r['samples'][0]:
                 r['rss_mib'] = statistics.median(s['rss'] for s in r['samples']) / MIB
                 field += f" {r['rss_mib']:.1f}MiB"
@@ -178,7 +228,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--rows', type=int, default=100000)
     ap.add_argument('--rounds', type=int, default=6)
-    ap.add_argument('--only', nargs='+', choices=[case[0] for case in CASES])
+    ap.add_argument('--tail', action='store_true',
+                    help='probe fallback latency with --local --baseline PATH and >=100 rounds')
+    ap.add_argument('--only', nargs='+', choices=[case[0] for case in CASES + TAIL])
     ap.add_argument('--gnu', type=Path, help='existing GNU sed 4.10 binary instead of cached source build')
     ap.add_argument('--baseline', type=Path, help='also compare a supplied bsed executable')
     build_mode = ap.add_mutually_exclusive_group()
@@ -188,6 +240,11 @@ def main():
     args = ap.parse_args()
     if args.rounds < 2 or args.rows < 4 or args.rows % 4:
         ap.error('need at least two rounds and a positive multiple of four rows')
+    if args.tail and (not args.local or not args.baseline or args.rounds < 100):
+        ap.error('--tail requires --local, --baseline PATH, and at least 100 rounds')
+    suite = TAIL if args.tail else CASES
+    if args.only and not set(args.only) <= {c[0] for c in suite}:
+        ap.error('select cases from the active suite only (--tail or standard)')
     signal.signal(signal.SIGALRM, deadline)
     dest = ROOT / '.compat/bench'
     dest.mkdir(parents=True, exist_ok=True)
@@ -214,7 +271,11 @@ def main():
         if args.variants:
             variants(work, editors)
         data = work / 'data'
-        fixtures(data, args.rows)
+        if args.tail:
+            data.mkdir()
+            tail_fixtures(data, args.rows)
+        else:
+            fixtures(data, args.rows)
         report = dict(platform=platform.platform(),
                       rows=args.rows, rounds=args.rounds,
                       binaries={k: digest(v) for k, v in editors.items()},
@@ -228,7 +289,7 @@ def main():
         if not args.candidate and (ROOT / '.git').exists():
             report['revision'] = sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
             report['dirty'] = bool(sp.check_output(['git', 'status', '--porcelain'], cwd=ROOT))
-        cases = [c for c in CASES if not args.only or c[0] in args.only]
+        cases = [c for c in suite if not args.only or c[0] in args.only]
         try:
             compare(editors, cases, data, args.rounds, report)
         finally:
