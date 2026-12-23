@@ -1,0 +1,83 @@
+namespace bsed
+
+priv fn version_text(dialect: Dialect) -> str {
+    let name = match dialect {
+        .Gnu => "GNU compatibility mode",
+        .Bsd => "BSD compatibility mode",
+        .Posix => "POSIX mode",
+    }
+    "bsed 0.1.0 ($name)\n"
+}
+
+priv fn usage_text(dialect: Dialect) -> str {
+    let mode = if dialect is .Bsd { "bsd" } else { "posix" }
+    let text = "usage: bsed [OPTION]... SCRIPT [FILE]...\n"
+    text.push("       bsed [OPTION]... (-e SCRIPT | -f FILE)... [FILE]...\n")
+    text.push("Try 'bsed --mode=${mode} --help' for more information.")
+    text
+}
+
+priv fn help_text(dialect: Dialect) -> str {
+    let title = match dialect {
+        .Posix => "bsed POSIX mode (default)",
+        .Gnu => "GNU compatibility mode (bsed, not GNU sed)",
+        .Bsd => "bsed BSD compatibility mode (macOS)",
+    }
+    let text = "Usage: bsed [OPTION]... SCRIPT [FILE]...\n"
+    text.push("       bsed [OPTION]... (-e SCRIPT | -f FILE)... [FILE]...\n")
+    text.push("$title. Read standard input if no FILE is given.\n")
+    text.push("Select --mode=posix|gnu|bsd first to override BSED_MODE.\n\n")
+    if dialect is .Gnu {
+        text.push("  -n, --quiet, --silent      suppress automatic printing\n")
+        text.push("  -E, -r, --regexp-extended  use extended regular expressions\n")
+        text.push("  -e, --expression=SCRIPT    add commands to the script\n")
+        text.push("  -f, --file=FILE            read commands from FILE (- for stdin)\n")
+        text.push("  -s, --separate             restart numbering, ranges and hold space per file\n")
+        text.push("  -i[SUFFIX], --in-place[=SUFFIX]  edit files; attach SUFFIX to keep backups\n")
+        text.push("      --follow-symlinks      follow input links, including with -i\n")
+        text.push("  -z, --null-data            use NUL record separators\n")
+        text.push("  -u, --unbuffered           minimize I/O buffering\n")
+        text.push("  -b, --binary               binary I/O (already the Unix default)\n")
+        text.push("  -l N, --line-length=N      wrap l output at N (0 disables wrapping)\n")
+        text.push("      --posix                use stricter GNU script syntax\n")
+        text.push("      --sandbox              reject e, r, w and their variants\n")
+        text.push("      --debug                run and trace the script on stdout\n")
+    } else {
+        text.push("  -n                suppress automatic printing\n")
+        text.push("  -E                use extended regular expressions\n")
+        text.push("  -e SCRIPT         add commands to the script\n")
+        text.push("  -f FILE           read commands from FILE (- for stdin)\n")
+        if dialect is .Bsd {
+            text.push("  -r                same as -E\n")
+            text.push("  -i SUFFIX         edit files; use -i '' for no backup\n")
+            text.push("  -a                open w destinations only when needed\n")
+            text.push("  -l, -u            minimize I/O buffering\n")
+        }
+    }
+    text.push("  --                end options\n")
+    text.push("  --check           validate only; no data input, execution or edits\n")
+    text.push("  --explain         validate and print the program without running it\n")
+    text.push("  --help, --version show this help or the bsed version\n\n")
+    text.push("Commands: s substitute, y translate, p print, d delete, q quit. See man bsed.\n\n")
+    text.push("Examples:\n")
+    if dialect is .Gnu {
+        text.push("  bsed --mode=gnu -n '0,/^end$/p' file\n")
+        text.push("  bsed --mode=gnu -i.bak 's/old/new/g' file\n\n")
+        text.push("Safety: e and s///e can run shell commands from input. Use trusted scripts.\n")
+        text.push("Use --sandbox to block shell and script file commands.\n")
+    } else if dialect is .Bsd {
+        text.push("  bsed --mode=bsd -n '1,+2p' file\n")
+        text.push("  bsed --mode=bsd -i .bak 's/old/new/g' file\n\n")
+        text.push("For NUL records (-z), use --mode=gnu.\n")
+        text.push("Safety: BSD mode does not execute shell commands.\n")
+    } else {
+        text.push("  bsed 's/old/new/g' file\n")
+        text.push("  bsed -En '/^[0-9]+:/p' file\n")
+        text.push("  bsed --check -f script.sed\n\n")
+        text.push("-i requires --mode=gnu or --mode=bsd as the first argument.\n")
+        text.push("For NUL records (-z), use --mode=gnu.\n")
+        text.push("Safety: POSIX mode does not execute shell commands.\n")
+    }
+    if !(dialect is .Posix) { text.push("Keep backups: -n with -i and no explicit print can empty files.\n") }
+    text
+}

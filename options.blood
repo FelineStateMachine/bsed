@@ -141,43 +141,48 @@ priv fn gnu_width(value: str) -> u64 {
     std.num.parse_u64(value[start..at]) ?? 0
 }
 
-priv fn gnu_usage_text() -> str {
-    let text = ""
-    text.push("Usage: bsed [OPTION]... SCRIPT [FILE...]\n")
-    text.push("       bsed [OPTION]... (-e SCRIPT | -f FILE)... [FILE...]\n")
-    text.push("Stream editor for filtering and transforming text (bsed, not GNU sed).\n\n")
-    text.push("  -n, --quiet, --silent     suppress automatic printing\n")
-    text.push("  -e, --expression=SCRIPT   add commands to the script\n")
-    text.push("  -f, --file=FILE           read more commands from FILE\n")
-    text.push("  -E, -r, --regexp-extended use extended regular expressions\n")
-    text.push("  -s, --separate            reset line numbers and ranges per file\n")
-    text.push("  -i[SUFFIX], --in-place[=SUFFIX]  replace files; optionally keep backups\n")
-    text.push("      --follow-symlinks     resolve input symlinks, including with -i\n")
-    text.push("  -z, --null-data           use NUL record separators\n")
-    text.push("  -u, --unbuffered          minimize input and output buffering\n")
-    text.push("  -b, --binary              binary I/O (already the Unix default)\n")
-    text.push("  -l N, --line-length=N     set wrap width for l (0 disables wrapping)\n")
-    text.push("      --sandbox             reject e, r and w commands and variants\n")
-    text.push("      --posix               disable GNU script extensions\n")
-    text.push("      --debug               trace program execution\n")
-    text.push("      --help, --version     show this help or the bsed version\n\n")
-    text.push("GNU mode can execute shell commands with e or s///e. Use trusted scripts.\n")
-    text
-}
-
-priv fn gnu_info(version: bool) -> Option<Options> needs { std.sys.Stdio } {
-    let text = if version {
-        "bsed 0.1.0 (GNU compatibility mode)\n"
-    } else {
-        gnu_usage_text()
-    }
+priv fn mode_info(dialect: Dialect, version: bool) -> Option<Options> needs { std.sys.Stdio } {
+    let text = if version { version_text(dialect) } else { help_text(dialect) }
     try { std.sys.Stdio.write_out(text)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("bsed: cannot write standard output")
             return .None
         },
     }
-    .Some(Options { quiet: false, extended: false, script: "", files: [], dialect: .Gnu, info: true, gnu_cli: true })
+    .Some(Options { quiet: false, extended: false, script: "", files: [], dialect, info: true, gnu_cli: dialect is .Gnu })
+}
+
+priv fn invalid_option(arg: str, utf8: bool, hint: str) -> Option<Options> needs { std.sys.Stdio } {
+    let shown = os_path(arg, utf8).display_safe()
+    std.sys.Stdio.eprintln("bsed: invalid option: ${shown}")
+    if !hint.is_empty() { std.sys.Stdio.eprintln("  $hint") }
+    .None
+}
+
+priv fn long_option_guidance(arg: str) -> str {
+    let end = std.bytes.find_byte(arg, 2, arg.len(), '=')
+    let name = arg[..end]
+    if gnu_flag(name) != 0 || name == "--posix" {
+        return "${name} requires --mode=gnu as the first argument"
+    }
+    ""
+}
+
+priv fn short_option_guidance(flag: u8) -> str {
+    if flag == 'i' { return "-i requires --mode=gnu or --mode=bsd as the first argument\n  GNU: -i[SUFFIX]   BSD: -i SUFFIX (use -i '' for no backup)" }
+    if flag == 'z' { return "-z requires --mode=gnu as the first argument" }
+    if flag == 'b' { return "-b requires --mode=gnu as the first argument" }
+    if flag == 's' { return "-s requires --mode=gnu as the first argument" }
+    if flag == 'r' { return "-r requires --mode=gnu or --mode=bsd as the first argument (or use -E)" }
+    if flag == 'u' { return "-u requires --mode=gnu or --mode=bsd as the first argument" }
+    if flag == 'l' { return "-l requires --mode=gnu (width) or --mode=bsd (unbuffered) as the first argument" }
+    if flag == 'a' { return "-a requires --mode=bsd as the first argument" }
+    if flag == 'F' { return "--follow-symlinks is long-only and requires --mode=gnu as the first argument" }
+    if flag == 'S' { return "--sandbox is long-only and requires --mode=gnu as the first argument" }
+    if flag == 'D' { return "--debug is long-only and requires --mode=gnu as the first argument" }
+    if flag == 'h' { return "use --help for usage" }
+    if flag == 'V' { return "use --version for version information" }
+    ""
 }
 
 priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_env: bool) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
@@ -185,6 +190,9 @@ priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_e
     let selected = if !args.is_empty() && args[0].starts_with("--mode=") {
         i = 1
         mode_named(args[0][7..])
+    } else if !args.is_empty() && args[0] == "--mode" {
+        std.sys.Stdio.eprintln("bsed: --mode requires a value (use --mode=posix, --mode=gnu or --mode=bsd)")
+        return .None
     } else if mode is .Some(name) {
         mode_named(name)
     } else { Option<Dialect>.Some(.Posix) }
@@ -220,10 +228,17 @@ priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_e
             opts.inspection = if check { .Check } else { .Explain }
             continue
         }
-        let long = gnu && arg.starts_with("--")
-        if long {
-            if arg == "--posix" { opts.dialect = .Posix; if opts.width == std.u64.MAX { opts.width = 70 }; continue }
-            if arg == "--help" || arg == "--version" { return gnu_info(arg == "--version") }
+        if arg == "--help" || arg == "--version" { return mode_info(dialect, arg == "--version") }
+        if arg == "--mode" || arg.starts_with("--mode=") {
+            std.sys.Stdio.eprintln("bsed: --mode must be the first argument")
+            return .None
+        }
+        let long = arg.starts_with("--")
+        if long && !gnu { return invalid_option(arg, utf8, long_option_guidance(arg)) }
+        if long && arg == "--posix" {
+            opts.dialect = .Posix
+            if opts.width == std.u64.MAX { opts.width = 70 }
+            continue
         }
         let at: u64 = 1
         while at < arg.len() {
@@ -250,8 +265,8 @@ priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_e
             if gnu && flag == 'z' { opts.zero = true; continue }
             if gnu && flag == 'b' { continue } // Unix I/O is already binary.
             if flag != 'e' && flag != 'f' && !((gnu || bsd) && flag == 'i') && !(gnu && flag == 'l') {
-                std.sys.Stdio.eprintln("bsed: invalid option: ${os_path(arg, utf8).display_safe()}")
-                return .None
+                let hint = if long { "" } else { short_option_guidance(flag) }
+                return invalid_option(arg, utf8, hint)
             }
             // GNU's optional suffix must be attached; BSD requires an argument,
             // including an explicit empty string when no backup is desired.
@@ -312,11 +327,11 @@ priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_e
     if !has_script {
         if opts.files.is_empty() {
             if gnu {
-                let usage = gnu_usage_text()
+                let usage = help_text(dialect)
                 let body = usage[..usage.len() - 1].clone()
                 std.sys.Stdio.eprintln(body)
             } else {
-                std.sys.Stdio.eprintln("usage: bsed [-En] SCRIPT [FILE...] | bsed [-En] (-e SCRIPT | -f SCRIPT_FILE)... [FILE...]")
+                std.sys.Stdio.eprintln(usage_text(dialect))
             }
             return .None
         }
