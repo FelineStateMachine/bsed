@@ -1,296 +1,322 @@
 # bsed performance
 
-> **Historical report (`c1817c8`).** The timings, allocation tables, and
-> compatibility figures below are a historical snapshot recorded at release
-> commit `c1817c8` (when `bsed` still called host libc regular expressions).
-> They are preserved as provenance, **not** a current speed or compatibility
-> claim for the pure-Blood editor. Run `just perf-check` to measure the current
-> release, or `just bench` to time it locally.
+At revision `9de824c` on an Apple M5 Pro (`arm64`, macOS 27.2.1 `26B131`, Blood
+0.0.19 `#54f5e63e`), the all-Blood `bsed` led GNU sed 4.10 on all 19 throughput
+workloads and led macOS `/usr/bin/sed` on all 15 common throughput workloads.
+Compared with `34ff70a` (the last C-backed revision, rebuilt in the same run),
+`bsed` was much faster on straight-line byte regular expressions (`4.65×` on
+`ere`, `2.57×` on `range`) and modestly faster on `ere-alt` (`1.20×`), while
+trailing by up to 5.9% on 12 of the 19 throughput workloads. Its
+main tradeoffs are slower process startup than GNU and macOS `sed`, higher peak
+RSS (`2.75–3.50 MiB`), a larger binary (`1,563,350` bytes), and higher whole-process
+allocation counts on general `pkg/regex` capture scripts. Across all 19
+throughput workloads, doubling the input caused no additional Blood heap
+allocations, cumulative heap bytes, or runtime buffer copies.
 
-At release commit `c1817c8` on Apple M5 Pro (macOS 27.2.1, Blood 0.0.19
-`#54f5e63e`), `bsed` led GNU sed 4.10 on 15 of 18 measured workloads, tied it
-on anchored range printing, and trailed on process startup and general ERE
-captures (`24.4` vs. `30.9` MiB/s). It led macOS `/usr/bin/sed` on all 13
-common throughput cases, though macOS `sed` started faster and used less RSS.
-On the streams tested, **doubling the input caused no additional
-Blood heap allocations, allocated bytes, or runtime buffer copies**.
+## Throughput and launch latency
 
-## How fast is bsed against GNU and macOS sed?
+Every editor received identical script and input bytes on a local filesystem
+with a warm page cache. Before timing each row, [tests/bench.py](tests/bench.py)
+verifies exit status `0` and identical SHA-256 digests on stdout (and the side
+file for `write`), then runs one untimed warmup against the timed sink. Rounds
+run in pairs using a seeded shuffled editor order followed by its reverse.
 
-All timings below ran on an Apple M5 Pro (arm64) running macOS 27.2.1
-(26B131), built with Blood 0.0.19 `#54f5e63e` at release commit `c1817c8`.
-Every editor received identical script and input bytes on the same local
-filesystem with a warm page cache. Before timing each row, the harness verifies
-zero exit status and matching SHA-256 digests on stdout (and any side file),
-then runs one untimed warmup against the timed sink. Rounds run in pairs using
-a seeded shuffled editor order followed by its reverse.
+Each throughput row ran eight rounds; `ms` is the median wall time (the mean of
+the two middle samples for an even round count) and includes process creation,
+script compilation, I/O, and exit. Timed stdout goes to `/dev/null`; `write`
+creates a real file without `fsync`. Reported rates are **MiB of main input per
+second** (`1 MiB = 2^20` bytes, computed from median wall time), except
+`startup`, which reports **milliseconds** for a single 6-byte record. The
+vs. `34ff70a` column is `34ff70a` median wall time divided by `bsed` median wall
+time (values above `1.00×` mean `bsed` is faster). `bsed RSS MiB` is the median
+child high-water mark from `wait4`, not the Python harness, cumulative
+allocations, or a system-wide peak. There are no timing pass/fail thresholds,
+and differences of a few percent on short runs can be noise.
 
-Medians include process creation, script compilation, I/O, and exit. Timed
-stdout goes to `/dev/null`; `write` writes a real new file without `fsync`.
-RSS is the median child high-water mark from `wait4`, not the Python harness,
-cumulative allocations, or a system-wide peak. There are no timing thresholds,
-and small differences can be noise.
-
-The table reports **MiB of main input per second**, except `startup`
-(milliseconds for a single 6-byte record). `Speedup` is the pre-optimization baseline (`0faf318`) wall time
-divided by `bsed` wall time; the final two columns give `bsed`'s median wall
-time and peak RSS. Each throughput row ran eight rounds over 200,000 ordinary
-rows (7,550,000 bytes), or 195 long records of 65,543 bytes. Exact fixtures
-and flags live in [tests/bench.py](tests/bench.py).
-
-| Workload | `0faf318` | `bsed` | GNU 4.10 | macOS | Speedup | ms | RSS MiB |
+| Workload | `34ff70a` | `bsed` | GNU 4.10 | macOS | vs. `34ff70a` | `bsed` ms | `bsed` RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `startup` | 2.35 | 2.35 | 2.21 | 1.76 | 1.00× | 2.35 | 2.4 |
-| `copy` | 1308.8 | 1388.0 | 478.1 | 328.0 | 1.06× | 5.19 | 2.7 |
-| `delete` | 1526.2 | 1595.6 | 818.0 | 467.4 | 1.05× | 4.51 | 2.5 |
-| `sub` | 96.2 | 470.1 | 131.1 | 74.7 | 4.89× | 15.32 | 2.7 |
-| `miss` | 282.2 | 704.6 | 387.1 | 168.2 | 2.50× | 10.22 | 2.7 |
-| `ere` | 24.6 | 24.4 | 30.9 | 21.8 | 0.99× | 295.63 | 2.7 |
-| `backref` | 69.1 | 73.0 | 8.3 | 19.2 | 1.06× | 98.66 | 2.7 |
-| `hold` | 211.1 | 551.9 | 218.3 | 143.2 | 2.61× | 13.05 | 2.7 |
-| `exchange` | 330.3 | 473.8 | 317.0 | 220.8 | 1.43× | 15.20 | 2.7 |
-| `range` | 336.7 | 338.7 | 338.1 | 219.6 | 1.01× | 21.26 | 2.7 |
-| `translate` | 499.0 | 974.6 | 410.5 | 290.7 | 1.95× | 7.39 | 2.7 |
-| `ascii-y` | 169.3 | 933.3 | 109.3 | 177.4 | 5.51× | 7.71 | 2.8 |
-| `unicode` | 160.8 | 323.0 | 113.9 | 152.2 | 2.01× | 15.94 | 2.8 |
-| `long` | 2887.0 | 2974.4 | 670.2 | 2551.9 | 1.03× | 4.10 | 2.8 |
-| `binary` | 55.1 | 216.6 | 62.1 | — | 3.93× | 11.45 | 2.6 |
-| `nul` | 95.3 | 494.7 | 129.1 | — | 5.19× | 14.55 | 2.7 |
-| `read` | 573.6 | 832.2 | 313.2 | — | 1.45× | 8.65 | 2.7 |
-| `write` | 13.6 | 906.5 | 320.2 | — | 66.52× | 7.94 | 2.7 |
+| `startup` | 2.39 | 2.29 | 2.18 | 1.79 | 1.04× | 2.29 | 2.75 |
+| `copy` | 1413.5 | 1397.5 | 487.8 | 332.2 | 0.99× | 5.15 | 2.92 |
+| `delete` | 1618.3 | 1608.6 | 857.8 | 476.1 | 0.99× | 4.48 | 2.75 |
+| `sub` | 498.7 | 486.3 | 133.6 | 72.4 | 0.98× | 14.81 | 2.97 |
+| `miss` | 750.0 | 745.0 | 396.6 | 157.1 | 0.99× | 9.67 | 2.97 |
+| `ere` | 21.8 | 101.0 | 32.3 | 16.4 | 4.65× | 71.26 | 3.08 |
+| `ere-alt` | 38.1 | 45.8 | 38.8 | 29.8 | 1.20× | 157.18 | 3.47 |
+| `utf8-ere` | 53.8 | 52.4 | 28.0 | 42.3 | 0.98× | 98.20 | 3.50 |
+| `backref` | 79.3 | 83.7 | 8.5 | 17.7 | 1.06× | 86.01 | 3.03 |
+| `hold` | 595.8 | 584.0 | 220.7 | 132.5 | 0.98× | 12.33 | 2.97 |
+| `exchange` | 471.2 | 473.7 | 335.0 | 211.7 | 1.01× | 15.20 | 2.98 |
+| `range` | 347.9 | 895.6 | 348.9 | 196.8 | 2.57× | 8.04 | 2.98 |
+| `translate` | 1046.3 | 1042.7 | 435.4 | 305.3 | 1.00× | 6.91 | 3.00 |
+| `ascii-y` | 1031.4 | 1032.8 | 98.3 | 157.0 | 1.00× | 6.97 | 3.00 |
+| `unicode` | 340.1 | 339.8 | 102.5 | 123.9 | 1.00× | 15.15 | 3.03 |
+| `long` | 3019.8 | 2989.2 | 698.9 | 2583.7 | 0.99× | 4.08 | 3.09 |
+| `binary` | 228.8 | 219.6 | 63.2 | — | 0.96× | 11.29 | 2.98 |
+| `nul` | 529.9 | 498.8 | 132.9 | — | 0.94× | 14.44 | 3.00 |
+| `read` | 915.2 | 910.9 | 336.3 | — | 1.00× | 7.90 | 3.09 |
+| `write` | 959.9 | 992.9 | 340.0 | — | 1.03× | 7.25 | 3.02 |
 
-### What each workload tests
+### Key workloads and fixtures
 
-The first 14 rows run in `bsed`'s default POSIX mode. `sub` replaces two `abc`
-literals per line, while `miss` searches for a literal that never occurs. `ere`
-rearranges two word/number capture pairs under `-E`, and `backref` exercises
-greedy BRE retries. `hold` combines a substitution with `G`; `exchange` runs 20
-`x` commands before printing; `range` prints lines matching anchored regex
-addresses. `translate` maps ASCII bytes in the `C` locale, `ascii-y` runs the
-same map under `en_US.UTF-8`, and `unicode` translates multibyte scalars.
-`long` searches for a literal near the end of each 65,543-byte record.
+The first 16 rows run in `bsed`'s default POSIX mode (`BSED_MODE` and
+`POSIXLY_CORRECT` unset). Ordinary rows repeat four tagged lines
+(`start`/`middle`/`end`/`other` plus `alpha abc abc beta:123 alpha:42\n`),
+yielding 200,000 rows (`7,550,000` bytes). Exact scripts and flags live in
+[tests/bench.py](tests/bench.py):
 
-The last four rows compare GNU mode only, because vendor dialects are not
-interchangeable: `binary` processes embedded NUL and high bytes in the `C`
-locale, `nul` uses `-z` NUL record separators, `read` runs `R` from a second
-file of the same size (reported throughput excludes the side-file bytes), and
-`write` writes matching first lines to a regular file via `W`.
+- **Launch and streaming basics:** `startup` (`-n 1p` on a 6-byte `alpha\n`
+  file), `copy` (`''`), and `delete` (`d`).
+- **Literal and hold-space edits:** `sub` (`s/abc/xyz/g`), `miss`
+  (`s/missing/xyz/g`), `hold` (`h;s/alpha/A/;x;G`), `exchange` (`-n` with 20
+  `x` commands before `p`), and `long` (`s/needle/hit/g` on 195 records of
+  65,543 bytes, `12,780,885` bytes total).
+- **Regular expressions:** `ere` (`-E 's/([a-z]+):([0-9]+)/\2=\1/g'`),
+  `ere-alt` (`-E 's/(alpha|beta):([0-9]+)/\2=\1/g'`, same output as `ere` but
+  with alternation), `utf8-ere` (`-E 's/(é|β)(.)/\2\1/g'` under `en_US.UTF-8`
+  on 200,000 27-byte UTF-8 rows, `5,400,000` bytes), `backref`
+  (`s/\(a.*\)\1/z/`), and `range` (`-n '/^start/,/^end/p'`).
+- **Character translation:** `translate` (`y/abc/ABC/` in `C`), `ascii-y` (the
+  same map in `en_US.UTF-8`), and `unicode` (`y/éaβ/αBç/` in `en_US.UTF-8` on
+  the `5,400,000`-byte UTF-8 fixture).
+- **GNU-mode cases (last 4 rows, `BSED_MODE=gnu`):** macOS `/usr/bin/sed` is
+  omitted because these GNU extensions are not portable across dialects.
+  `binary` runs `s/abc/q/g` on 200,000 13-byte records with embedded NUL and
+  high bytes (`2,600,000` bytes); `nul` runs `-z 's/abc/q/g'` on 200,000
+  NUL-terminated records (`7,550,000` bytes); `read` runs `-n 'R extra'` from
+  an identical `7,550,000`-byte side file (excluded from reported MiB/s); and
+  `write` writes all lines to a new regular file with `-n 'W result'`.
 
-### Reading the results fairly
+### Tradeoffs: where bsed trails
 
-**Startup, RSS, and binary size.** A dedicated 60-round `startup` run measured
-**2.25 / 2.27 / 2.15 / 1.78 ms** (`0faf318` / `bsed` / GNU 4.10 / macOS).
-Across all cases, median peak RSS stayed within 2.38–2.80 MiB for `0faf318`,
-2.42–2.83 MiB for `bsed`, 1.97–2.90 MiB for GNU 4.10, and 1.23–1.75 MiB for
-macOS. The release binary grew from 604,837 to 637,956 bytes, so `bsed` is not
-the smallest editor. If minimal launch latency and memory footprint matter most
-and its dialect fits, macOS `/usr/bin/sed` is the lighter choice.
+**Process startup (60-round launch measurement).** Eight rounds are noisy at
+~2 ms: in the main table `bsed` looks slightly faster than `34ff70a` (`2.29`
+vs. `2.39 ms`). A dedicated 60-round launch run
+(`just bench --only startup --rounds 60`) measured medians of **2.23 / 2.23 /
+2.13 / 1.75 ms** (`34ff70a` / `bsed` / GNU 4.10 / macOS).
 
-**Where `bsed` trailed or tied at `c1817c8`.** General ERE capture and
-substitution (`ere`) was the main throughput gap at 24.4 vs. GNU's 30.9 MiB/s
-(~1% below `0faf318` at 24.6, above macOS's 21.8), while `range` was effectively
-tied with GNU (338.7 vs. 338.1 MiB/s).
+**Peak RSS and binary size.** In the main series, median
+peak child RSS ranged across **2.75–3.50 MiB** for `bsed`, compared with
+**2.48–2.91 MiB** for `34ff70a`, **1.97–2.94 MiB** for GNU 4.10, and
+**1.23–1.75 MiB** for macOS `/usr/bin/sed`. `bsed` used more RSS than every
+comparison editor on each shared workload, peaking on `utf8-ere` (`3.50 MiB`) and
+`ere-alt` (`3.47 MiB`). Binary size more than doubled: `bsed` is **1,563,350 bytes** (~1.49 MiB),
+versus **704,229 bytes** for `34ff70a`, **271,616 bytes** for GNU 4.10, and
+**268,256 bytes** for macOS `/usr/bin/sed`. When minimal startup latency,
+memory footprint, or binary size matters most and its dialect suffices, macOS
+`/usr/bin/sed` is the lighter choice.
 
-**Batched regular-file writes.** The 66.52× speedup on `write` depends on many
-consecutive short writes to a single regular file. It does not apply to pipes,
-devices, alternating destinations, or durability-sensitive workloads.
+**Slight throughput regressions against `34ff70a`.** Moving off libc regex
+brought gains on `ere` (`4.65×`), `range` (`2.57×`), and `ere-alt`
+(`1.20×`), but `bsed` was slower than `34ff70a` on 12 of the 19 throughput
+cases. The clearest gaps were `nul` (`0.94×`, `498.8` vs. `529.9 MiB/s`) and
+`binary` (`0.96×`, `219.6` vs. `228.8 MiB/s`), followed by `sub` (`0.98×`),
+`utf8-ere` (`0.98×`, `52.4` vs. `53.8 MiB/s`), and `hold` (`0.98×`). The
+remaining gaps were under 1.2%.
 
-## Does memory stay constant as input grows?
+## What the regex and I/O cases exercise
 
-It did on these workloads, which bound record lengths and retained state. `just perf-check` compiles
-one release binary and runs `blood profile --bin … --alloc --json` in a fresh
-process for each input size. It enforces zero exit status, exact equality of
-all three runtime counters between 65,536 and 131,072 rows (64 and 128 records
-for `long`), and ceilings of 96 heap allocations, 4 MiB cumulative heap bytes,
-and 1 runtime buffer copy. The smaller size is large enough to warm buffers
-across delimiter and refill alignments; shorter streams can finish before the
-output buffer reaches its final capacity.
+`bsed` dispatches each compiled pattern to one of four matching paths:
 
-| Workload | `0faf318` allocs (small → large) | `bsed` allocs (both) | `0faf318` bytes (large) | `bsed` bytes (both) |
-| --- | ---: | ---: | ---: | ---: |
-| `copy` | 66 → 104 | 27 | 337,096 | 329,088 |
-| `sub` | 76 → 114 | 36 | 338,808 | 330,728 |
-| `ere` | 81 → 119 | 41 | 339,096 | 331,016 |
-| `backref` | 65,614 → 131,188 | 39 | 18,033,984 | 200,248 |
-| `hold` | 79 → 117 | 39 | 273,712 | 265,632 |
-| `translate` | 131,143 → 262,253 | 33 | 8,726,728 | 331,576 |
-| `ascii-y` | 327,703 → 655,383 | 22 | 38,078,096 | 330,760 |
-| `unicode` | 327,703 → 655,383 | 29 | 38,078,096 | 331,256 |
-| GNU `R` | 196,729 → 393,413 | 45 | 37,113,424 | 397,712 |
-| GNU `W` | 65,605 → 131,179 | 41 | 9,514,120 | 331,032 |
+- **Short ASCII literals (`sub`, `miss`, `long`, `binary`, `nul`, `hold`):**
+  Case-sensitive, single-line patterns of 1–64 ASCII non-NUL bytes with no
+  regex operators search eligible input directly with `std.bytes.find`.
+- **Straight-line byte VM (`ere`, `range`):** Case-sensitive, single-line,
+  single-byte (`C`-locale) patterns without alternation, backreferences,
+  repeated groups, locale classes, or ambiguous adjacent variable-length terms
+  can compile to a straight-line byte VM. It pre-scans mandatory literal bytes and
+  returns the match span and subgroup captures in one pass under a work budget,
+  promoting the expression once to `pkg/regex`'s linear engine if a
+  pathological near-miss exhausts that budget.
+- **`pkg/regex` linear engine + second-pass Pike captures (`ere-alt`,
+  `utf8-ere`):** Alternation (`(alpha|beta)`) and UTF-8 matching exclude the
+  straight-line byte VM. Instead, `pkg/regex`'s linear matcher finds the
+  leftmost-longest match span first; only when a replacement references
+  subgroups (`\1`–`\9`) does `bsed` run a second pass with an end-anchored
+  ordered Pike VM (`(?:...)\z`) over that span to extract capture offsets.
+- **Bounded backreference VM (`backref`):** Straight-line single-byte patterns
+  with backreferences run in a budgeted backtracking byte VM that reuses a
+  per-matcher retry vector, pre-scans mandatory literals, and advances byte
+  dots in bulk (`83.7 MiB/s`, `9.8×` GNU 4.10). Non-ASCII UTF-8 lines and
+  backreference patterns outside that subset (such as alternation with
+  backreferences) fall back to `pkg/regex`'s bounded `PcreMatcher`, which is
+  not directly exercised by the 20 benchmark cases above.
 
-These whole-process figures from `c1817c8` include startup, parsing, and
-initial buffer growth; absolute counts can vary slightly with temporary path
-length. Both versions reported **one** Blood buffer copy on every case at both
-sizes—that counter tracks Blood runtime buffer ownership, not `memcpy` calls,
-bytes moved, or kernel copies. The exclusion of libc regex allocations in that
-snapshot is historical: `c1817c8` used host libc regex, whereas the current
-editor is written entirely in Blood and does not call libc regex (external
-child processes remain outside Blood's runtime counters). Run `just perf-check`
-to measure the current release.
+Outside regex matching, `y` pre-compiles translation maps once per script and
+edits byte/ASCII maps in place. For `write`, a single reusable side buffer
+batches consecutive short writes to one regular file and flushes on destination
+switch, buffer threshold, before blocking refills or lookahead, before side
+reads or shell execution, at EOF, and on error paths. That batching does not
+apply to pipes, devices, stdio aliases, `-u` unbuffered mode, BSD lazy-open
+mode, large writes, or alternating destinations. Because regular-file writes
+are buffered and not `fsync`ed, another process observing the file mid-stream
+will not see every line immediately (pass `-u` in GNU mode when immediate
+visibility is required), and `-i` in-place transactions do not cover side
+files.
 
-In a separate three-run RSS check, scaling a 32-byte row 32× (from 65,536 to
-2,097,152 rows) kept `bsed` at **2.66 MiB** for copying and **2.67 MiB** for
-both `C`-locale translation and global substitution. Longer records, growing
-pattern or hold spaces (such as intentional accumulation with `H` or `N`), many
-operands or `R` cursors, queued output, and more complex scripts can all need
-more memory.
+## Memory scaling, allocations, and microbenchmarks
 
-### Native steady-state budgets and microbenchmarks
+`just perf-check` compiles one release binary and runs
+[tests/perf_check.py](tests/perf_check.py), which profiles each of the 19
+throughput cases (omitting `startup`) in a fresh process via `blood profile
+--bin … --json --alloc --runs 1 --warmup 0` at **65,536** and **131,072** rows
+(**64** and **128** records for `long`). It enforces exit status `0`, exact
+equality of all three counters across the 2× input increase, and whole-process
+ceilings of **96 heap allocations**, **4 MiB** cumulative heap bytes, and **1
+runtime buffer copy** on 17 cases. The two `pkg/regex` capture cases have
+higher whole-process ceilings—**416 allocations / 48 buffer copies** for
+`ere-alt` and **272 allocations / 16 buffer copies** for `utf8-ere`—with the
+same **4 MiB** cumulative byte limit and the same flat-scaling requirement.
 
-[perf.blood](perf.blood) wraps hot kernels in private `@budget` functions that
-enforce zero heap allocations and zero buffer copies after reservation, along
-with contracts and seeded property tests of substitutions, transfers, address
-selection, and scans. `just perf-check` runs 32 seeds per property and release
-retry checks.
+| Workload | Heap allocations | Cumulative bytes | Buffer copies |
+| --- | ---: | ---: | ---: |
+| `copy` | 27 | 329,088 | 1 |
+| `delete` | 18 | 67,792 | 1 |
+| `sub` | 37 | 330,920 | 1 |
+| `miss` | 36 | 330,848 | 1 |
+| `ere` | 48 | 332,768 | 1 |
+| `ere-alt` | 373 | 424,568 | 45 |
+| `utf8-ere` | 246 | 418,060 | 12 |
+| `backref` | 41 | 200,624 | 1 |
+| `hold` | 40 | 265,824 | 1 |
+| `exchange` | 38 | 340,520 | 1 |
+| `range` | 43 | 200,616 | 1 |
+| `translate` | 33 | 331,576 | 1 |
+| `ascii-y` | 28 | 331,344 | 1 |
+| `unicode` | 35 | 331,840 | 1 |
+| `long` | 29 | 658,481 | 1 |
+| `binary` | 40 | 199,968 | 1 |
+| `nul` | 40 | 199,768 | 1 |
+| `read` | 45 | 397,712 | 1 |
+| `write` | 41 | 331,032 | 1 |
 
-Because Blood 0.0.19 requires effect-free benchmark entries, the five native
-`blood bench` targets measure parsing, scanning, and hold transfers rather than
-full regex execution (use CLI profiles for regex work). On this host, native
-medians were roughly 4 ns per transfer pair, 6 ns per address parse, 93 ns per
-substitution parse, 58 ns per field scan, and 3 ns per three-line scan. Treat
-these fixed fixtures as local diagnostics, not predictions of CLI latency.
+Every row reported identical counts at 65,536 and 131,072 rows. These are
+whole-process figures that include startup, script parsing, regex compilation,
+and initial buffer growth; absolute counts can shift slightly with temporary
+path length. The 65,536-row baseline is large enough to cross 64 KiB I/O buffer
+boundaries (very short inputs can finish before buffers reach their steady
+capacity). "Buffer copies" tracks Blood runtime buffer-ownership copies, not
+`memcpy` calls, bytes moved, or kernel copies. Because `bsed` is written
+entirely in Blood, regex compilation and matching allocations are included in
+these counters; external child processes spawned by GNU `e` or `s///e` remain
+outside them. These results are specific to the tested scripts and inputs. Longer
+records, intentional accumulation (`H`, `N`), many operands or `R` cursors,
+queued output, or larger scripts all require more memory.
 
-## Why did `c1817c8` perform this way?
+### Separate 32× RSS scaling experiment
 
-Most of the gains measured at `c1817c8` came from avoiding repeated per-record
-work rather than removing checks.
+In a separate three-run RSS experiment using a 32-byte row (`foo abc bar abc
+123456789012345\n`), scaling the input 32× from 65,536 rows (`2 MiB`) to
+2,097,152 rows (`64 MiB`) kept median child peak RSS (`wait4`) flat at
+**2.91 MiB** for `copy`, **2.95 MiB** for `sub`, and **2.98 MiB** for
+`translate` (`C` locale) at both sizes. This experiment probed only those three
+bounded-line workloads and did not cover general `pkg/regex` capture scripts or
+state-accumulating commands.
 
-**Pre-compiled translations and in-place ASCII edits.** `Script` stores `y`
-translation maps outside the instruction array as a byte table or sorted scalar
-map instead of decoding operands and rebuilding maps on every line. Invalid
-bytes stay distinct from Unicode scalars, and the original operands remain
-available for `--debug`. Byte and ASCII-only maps edit a mutable slice in
-place; on an isolated 100k-row UTF-8 ASCII `y` plus print probe, in-place
-editing cut wall time from 13.17 to 5.63 ms compared to an out-of-place
-pre-compiled map.
+### Steady-state kernel budgets and native microbenchmarks
 
-**Short literal search.** After standard regex validation, case-sensitive ASCII
-literals up to 64 bytes search eligible byte input via `std.bytes.find`. The
-64-byte cap bounds worst-case repeated comparisons, while non-ASCII UTF-8
-subjects, case-folded searches, and general regexes stay on the existing paths.
-In a 100k-row `-n` literal substitution probe, this reduced runtime from 38.15
-to 8.82 ms.
+[perf.blood](perf.blood) wraps isolated post-reservation kernels (substitution,
+hold transfer, regex address selection, field scanning, byte scanning, and
+pre-compiled translation) in `@budget(max_heap_allocs: 0, max_buffer_copies:
+0)` tests. `just perf-check` runs those release budget checks, retry-scratch
+reuse tests, and four 32-seed property tests before running
+[tests/perf_check.py](tests/perf_check.py).
 
-**Reusable runtime state and dispatch.** `Matcher` retains its retry vector
-across global substitutions while charging the same VM work budget, and
-advances byte-VM dots in bulk under that budget—bringing a 100k-row BRE retry
-probe from 53.88 to 48.87 ms. Each `R` cursor owns reusable scratch and an operand
-vector, `W` borrows the first line, and input refills only build path strings
-on open or error. A cached delimiter lets the flush probe and reader share one
-SIMD scan (invalidated on consume or refill), and command dispatch updates
-range state in place while skipping range checks for single-address commands.
-In 100k-row release probes, 20 `x` exchanges plus `p` fell from 11.13 to
-9.38 ms; delimiter-cache reuse alone was near neutral on `p`.
+Running `blood bench --samples 7 --min-ms 45 --warmup-ms 70` (`-O3`, peak RSS
+`2.1 MiB` across all five targets) measured the five fixed-fixture, effect-free
+kernels in [perf.blood](perf.blood):
 
-**Batched regular-file side writes.** A single reusable side buffer batches
-small writes to regular files and flushes on destination switch, buffer
-threshold, before a potentially blocking refill or lookahead, before side reads
-or shell execution, at stream completion, and on error paths. Failed partial
-writes are never replayed. Unbuffered mode (`-u`), BSD lazy-open mode, pipes,
-devices, stdio aliases, and large writes bypass the buffer, and alternating
-destinations see little batching. Because ordinary regular-file writes are
-buffered into blocks, another process observing the file mid-stream will not
-see every line immediately; pass `-u` in GNU mode when immediate visibility is
-required. In-place transactions do not cover side files.
+| Benchmark | Median (ns/iter) | p95 (ns/iter) | Fixture |
+| --- | ---: | ---: | --- |
+| `bench_hold_transfer` | 3.75 | 3.93 | overwrite + append pair on a 65-byte line |
+| `bench_parse_address` | 5.92 | 6.05 | GNU step address `12~3` |
+| `bench_parse_substitution` | 88.21 | 89.94 | `s/[a-z]+/<&>/g;` |
+| `bench_scan_field` | 55.31 | 57.55 | `[a-z/]+\n/tail` up to `/` |
+| `bench_scan_line` | 3.26 | 4.12 | three lines scanned with `std.bytes.find_byte` |
 
-**SIMD scanning.** Blood's `std.bytes.find_byte` already lowers to
-NEON on arm64. In a standalone native probe over 64 KiB buffers, hand-written
-32-byte SIMD matched the standard scan at ~1.4 ns per hit on 64-byte records,
-improved 1,024-byte records from 12.25 to 10.02 ns, and regressed a 24-byte
-scan from 0.70 to 2.51 ns, so the standard implementation was kept.
+These microbenchmarks exclude regex execution and CLI I/O; treat them as local
+kernel diagnostics rather than predictions of end-to-end CLI latency.
 
-## Do compiler flags or PGO help?
+## Compiler flags and PGO
 
-At `c1817c8`, `just bench --local --variants --rows 100000 --rounds 6` compared
-the default release build against five alternatives across all 18 workloads.
-Every variant passed identical per-workload output checks.
+`just bench --local --variants --rows 100000 --rounds 6` compared the default
+`blood build --release` build against five compiler configurations across all
+20 workloads. Every variant passed identical per-workload output SHA-256
+checks.
 
-| Build variant | Geometric mean speedup vs. default |
-| --- | ---: |
-| `--opt 2` | 1.017× |
-| `--opt 3` | 0.997× |
-| Thin LTO (`--lto thin`) | 1.019× |
-| Full LTO (`--lto full`) | 1.025× |
-| Profile-guided (`--pgo`) | 1.106× |
+| Build variant | Geometric mean vs. default | Min / max across 20 cases |
+| --- | ---: | --- |
+| `--opt 2` | 1.004× | 0.94× (`read`) – 1.06× (`startup`) |
+| `--opt 3` | 0.998× | 0.97× (`miss`) – 1.03× (`copy`) |
+| Thin LTO (`--lto thin`) | 1.020× | 0.96× (`read`) – 1.17× (`unicode`) |
+| Full LTO (`--lto full`) | 1.022× | 0.96× (`long`) – 1.16× (`unicode`) |
+| Profile-guided (`--pgo`) | 1.105× | 1.01× (`translate`) – 1.29× (`exchange`) |
 
-Keep the default `blood build --release` configuration. These geometric means
-weight all 18 cases equally and do not represent any specific production mix.
-LTO results were mixed: full LTO sped up Unicode translation but slowed startup
-and `R`.
+Keep the default `blood build --release` configuration. The
+geometric means weight all 20 cases equally and do not reflect any specific
+production mix. LTO results were mixed: both Thin and Full LTO sped up
+`unicode` by 16–17% while slowing `read`, `long`, or `startup`.
 
-PGO is useful for fixed workloads—yielding 1.30× on BRE retries and 1.16× on
-literal substitution, with no gain on long records—but the harness trains by
-merging profiles across all benchmark scripts on a separate 8,192-row fixture.
-That tests a different input size, **not** unseen scripts. Blood reported zero
-stale functions and 1,189 live unprofiled functions across 41 of 46 units. Before
-distributing a PGO binary, train on representative production scripts and
-re-run correctness checks; ordinary builds require no training data. Hardware
-performance counters were unavailable on this host, so no cycle or cache-miss
-claims are made.
+PGO improved every benchmark row (`1.29×` on `exchange`, `1.21×` on `nul`,
+`1.19×` on `unicode`, `1.18×` on `sub`, `1.17×` on `backref`), **but**
+[tests/bench.py](tests/bench.py) trains by merging profiles from all 20
+benchmark scripts on a separate 8,192-row fixture. That varies input size,
+**not** unseen scripts. During the PGO build, Blood reported `0` stale
+functions and `1,895` live unprofiled functions across 73 of 78 compilation
+units. Before distributing a PGO binary, train on representative production
+scripts and re-run correctness checks.
 
-## How do I measure the current release or reproduce comparisons?
+## Scope and limits of these measurements
 
-Building the current `bsed` requires only the pinned Blood 0.0.19 toolchain,
-with no separate C compilation steps or other dependency installations. Before
-the first build, run `blood pkg fetch` to fetch and verify the locked
-first-party Blood regex source (`blood pkg fetch --offline` verifies an
-existing cache).
+- **Single environment:** All numbers come from one Apple M5 Pro running macOS
+  27.2.1 with warm local-filesystem page cache. Other CPUs, operating systems,
+  cold caches, pipes, and slow disks will shift both absolute rates and
+  relative margins.
+- **Bounded synthetic fixtures:** The 20 CLI cases test single-file streaming
+  with fixed short or 64 KiB records. They do not measure unbounded line or
+  hold-space growth, multi-file invocations, complex nested alternations,
+  case-folded Unicode regexes, or `PcreMatcher` backreference fallbacks.
+- **Not a conformance or vendor-parity claim:** Matching SHA-256 digests on
+  these 20 scripts proves agreement only on these inputs. For upstream test
+  suites, dialect differences, and known mismatches, see
+  [the compatibility report](tests/upstream/README.md).
 
-Running the benchmark and check scripts also requires `just`, Python 3.10+, and
-an `en_US.UTF-8` locale. Historical `git archive` comparisons (such as
-`0faf318` or `c1817c8`) and GNU control builds still need their own toolchains,
-including a C compiler, along with a local git checkout containing the baseline
-commit. Running `--variants` also requires LLVM's `llvm-profdata` (via `xcrun`
-on macOS).
+## Reproducing these measurements
 
-`just bench` itself makes **no network downloads**. By default it uses the
-checksum-verified GNU sed 4.10 archive in `.compat/cache/gnu/` (and
-`/usr/bin/sed` on Darwin). Either prime that cache first with the opt-in,
-network-capable `just compat --only gnu`, pass `--gnu /absolute/path/to/sed-4.10`,
-or pass `--local` to compare only `0faf318` and the working tree.
+Building `bsed` requires only the pinned Blood 0.0.19 toolchain. On a fresh
+clone, fetch and verify the locked first-party Blood regex package before the
+first build (`blood pkg fetch --offline` verifies an existing cache).
+
+Running the checks and benchmarks also requires `just`, Python 3.10+, and an
+`en_US.UTF-8` locale. Rebuilding the C-backed `34ff70a` baseline via `git
+archive` (the default) requires a local git checkout containing `34ff70a` and a
+C compiler/linker; pass `--baseline PATH` to reuse an existing binary instead.
+Running `--variants` also requires `llvm-profdata` (`xcrun llvm-profdata` on
+macOS).
+
+`just bench` itself makes **no network downloads**. By default it builds GNU
+sed 4.10 from the checksum-verified archive in `.compat/cache/gnu/sed-4.10.tar.xz`
+(and uses `/usr/bin/sed` on macOS). Choose one of three setups:
+
+1. **Local only (no GNU build or cache):** pass `--local` to compare only
+   `34ff70a` and the working tree.
+2. **Existing GNU sed 4.10 binary (offline):** pass
+   `--gnu /absolute/path/to/sed-4.10`.
+3. **Cached GNU source build (opt-in network step once):** prime
+   `.compat/cache/gnu/` with `just compat --only gnu` (downloads and builds
+   upstream GNU sed 4.10; see [the compatibility report](tests/upstream/README.md)
+   for download and execution notes), then run `just bench`.
 
 ```sh
 blood pkg fetch                                  # or: blood pkg fetch --offline
 just test && just perf-check
 blood bench --samples 7 --min-ms 45 --warmup-ms 70
-just bench --local --only sub miss translate     # no reference build
+just bench --local --only sub miss translate     # no GNU build or cache
 just bench --rows 200000 --rounds 8
 just bench --only startup --rounds 60
 just bench --local --variants --rows 100000 --rounds 6
-just compat --uutils-control                     # opt-in; downloads and runs upstream code
 ```
 
-`just bench` defaults to 100,000 rows and six rounds, building both the working
-tree and a `git archive` of `0faf318` with `blood build --release` (pass
-`--baseline PATH` to reuse an existing baseline binary). Each run writes
-`.compat/bench/run-*/results.json` with revision, dirty state, toolchain,
-platform, binary digests, scripts, input sizes, validation hashes, and raw
-samples.
-
-To observe historical `0faf318` allocation counts without applying the new
-ceilings to old code:
-
-```sh
-base=$(mktemp -d)
-git archive 0faf318 | tar -x -C "$base"
-python3 -B tests/perf_check.py --observe "$base"
-```
-
-## Were semantics preserved at `c1817c8`?
-
-At `c1817c8`, `just test` passed 648 cases (85 native, 563 CLI), also
-under ASan and UBSan.
-
-The opt-in `just compat --uutils-control` matrix on that build
-matched every case status and paired control from `0faf318` when compared by
-suite and test name—meaning no regressions against `0faf318`, **not** that
-every upstream case passed.
-
-In that `c1817c8` run, the two GNU suite failures required GNU branding and
-help text, and the two additional uutils failures compared to GNU 4.10
-reflected intentional symlink safety on `-i`. Complex repeated nullable and
-anchored ERE alternatives were a portability gap (24 mismatches); the single
-timeout was the GNU reference on case `seed490/424`. See
-[the compatibility report](tests/upstream/README.md) for vendor differences,
-execution warnings, and reproduction details.
+Without flags, `just bench` uses 100,000 rows and 6 rounds. Each run writes
+`.compat/bench/run-*/results.json` containing revision, dirty status, Blood
+toolchain, platform, binary SHA-256 digests and sizes, scripts, input sizes,
+validation digests, and raw per-round samples.

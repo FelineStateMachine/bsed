@@ -123,5 +123,5 @@ can exit with a status mod 256).
 See the [manual page](man/bsed.1) (`mandoc man/bsed.1`) for command syntax,
 options, environment variables, and full exit-status details, the
 [compatibility guide](tests/upstream/README.md) for upstream suites and vendor
-differences, and the [performance report](PERFORMANCE.md) for historical
-benchmark numbers, methodology, and allocation scaling.
+differences, and the [performance report](PERFORMANCE.md) for release
+benchmarks, methodology, and memory scaling.
