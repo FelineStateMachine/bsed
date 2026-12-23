@@ -1,0 +1,302 @@
+namespace bsed
+
+// Focused measured kernels for bsed's allocation-free editing hot paths.
+// Benchmarks use fixed fixtures; steady-state wrappers prove the inner calls
+// can run without heap allocation or buffer copies once buffers are reserved.
+
+priv fn seeded_bytes(mut rng: std.rand.Rng, limit: u64) -> Vec<u8>
+    requires limit > 0 && limit <= 1024
+    ensures { bytes => bytes.len() <= limit } {
+    let bytes: Vec<u8> = []
+    let n = rng.below(limit + 1)
+    while bytes.len() < n {
+        bytes.push(rng.below(256).to_u8())
+    }
+    bytes
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_substitute(mut matcher: Matcher, sub: Sub, line: [u8], mut out: std.bytes.Bytes) -> i32
+    needs { Rx }
+    requires out.cap() >= 4096 && line.len() <= 128
+    ensures { status => status == 0 || status == 1 } {
+    substitute(mut matcher, sub, line, mut out)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_transfer(mut dst: Space, src: Space, append: bool, delimiter: u8) -> u64
+    requires dst.data.cap() >= dst.data.len() + src.data.len() + 1
+    ensures { len => len >= src.data.len() } {
+    transfer(mut dst, src, append, delimiter)
+    dst.data.len()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_select_regex(pattern: Space, mut matcher: Matcher, mut input: Input) -> bool
+    needs { Rx, std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace }
+    requires !pattern.data.is_empty() {
+    accepts(.Regex(1), pattern, mut matcher, mut input, []) ?? false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_scan_field(text: str, sep: str) -> (u64, u64)
+    requires !sep.is_empty() && text.len() <= 23
+    ensures { r => r.0 <= text.len() && r.1 <= text.len() } {
+    let at: u64 = 0
+    let field = scan_field(text, mut at, sep, .Pattern, .Posix) ?? ""
+    (field.len(), at)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_scan_bytes(line: [u8], needle: u8) -> u64
+    requires line.len() <= 256
+    ensures { found => found <= line.len() } {
+    std.bytes.find_byte(line, 0, line.len(), needle)
+}
+
+pub fn bench_parse_substitution(mut b: std.perf.Bencher) -> u64 {
+    let text = "s/[a-z]+/<&>/g;"
+    let expressions: Vec<Expression> = []
+    let ctx = ParseContext {}
+    let acc: u64 = 0
+    while b.step() {
+        expressions.clear()
+        let at: u64 = 1
+        let step_at: u64 = 0
+        let command = substitution(text, mut at, mut expressions, true, .Posix, mut ctx, mut step_at) ?? .Print
+        acc = acc.wrapping_add(expressions.len()).wrapping_add(at)
+        if command is .Substitute(_) { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+pub fn bench_hold_transfer(mut b: std.perf.Bencher) -> u64 {
+    let line = b"abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789!"
+    let src = Space { data: std.bytes.Bytes.with_capacity(line.len() + 1), terminated: false }
+    src.data.push_bytes(line)
+    let dst = Space { data: std.bytes.Bytes.with_capacity(512) }
+    let acc: u64 = 0
+    while b.step() {
+        transfer(mut dst, src, false, '\n')
+        acc = acc.wrapping_add(dst.data.len())
+        transfer(mut dst, src, true, '\n')
+        acc = acc.wrapping_add(dst.data.len())
+    }
+    acc
+}
+
+pub fn bench_parse_address(mut b: std.perf.Bencher) -> u64 {
+    let text = "12~3"
+    let expressions: Vec<Expression> = []
+    let acc: u64 = 0
+    while b.step() {
+        let at: u64 = 0
+        let address = parse_address(text, mut at, mut expressions, true, .Gnu, false) ?? .All
+        acc = acc.wrapping_add(at).wrapping_add(expressions.len())
+        if address is .Step(_, _) { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+pub fn bench_scan_field(mut b: std.perf.Bencher) -> u64 {
+    let text = r#"[a-z/]+\n/tail"#
+    let acc: u64 = 0
+    while b.step() {
+        let at: u64 = 0
+        let field = scan_field(text, mut at, "/", .Pattern, .Posix) ?? ""
+        acc = acc.wrapping_add(field.len()).wrapping_add(at)
+    }
+    acc
+}
+
+pub fn bench_scan_line(mut b: std.perf.Bencher) -> u64 {
+    let line = b"alpha beta gamma delta\nsecond line with words and digits 0123456789\nthird line without a trailing feed"
+    let acc: u64 = 0
+    while b.step() {
+        let at: u64 = 0
+        while at < line.len() {
+            let end = std.bytes.find_byte(line, at, line.len(), '\n')
+            acc = acc.wrapping_add(end - at)
+            at = if end < line.len() { end + 1 } else { line.len() }
+        }
+    }
+    acc
+}
+
+test "seeded substitution replaces every digit byte" (seed: u64) {
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [Expression { source: "[0-9]" }] }
+        let .Some(matcher) = compile_regex(script, false, false) else { assert false; return }
+        defer free_regex()
+        let rng = std.rand.seeded(seed)
+        let sub = Sub { regex: 1, replacement: std.bytes.of_str("#"), global: true }
+        let out = std.bytes.Bytes.with_capacity(256)
+        let trial: u64 = 0
+        while trial < 32 {
+            let line = seeded_bytes(mut rng, 96)
+            let digits: u64 = 0
+            for byte in line { if byte >= '0' && byte <= '9' { digits += 1 } }
+            let status = substitute(mut matcher, sub, line, mut out)
+            if digits == 0 {
+                assert status == 0
+            } else {
+                assert status == 1
+                assert out.len() == line.len()
+                for i in 0..line.len() {
+                    let old = line[i]
+                    let got = out.byte(i)
+                    if old >= '0' && old <= '9' { assert got == '#' } else { assert got == old }
+                }
+            }
+            trial += 1
+        }
+    }
+}
+
+test "seeded hold transfer preserves bytes and terminator" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let trial: u64 = 0
+    while trial < 32 {
+        let src_bytes = seeded_bytes(mut rng, 48)
+        let dst_bytes = seeded_bytes(mut rng, 48)
+        let src = Space { data: std.bytes.Bytes.from_vec(move src_bytes), terminated: rng.below(2) == 1 }
+        let dst = Space { data: std.bytes.Bytes.from_vec(move dst_bytes), terminated: !src.terminated }
+        let append = rng.below(2) == 1
+        let delimiter = rng.below(256).to_u8()
+        let expected: Vec<u8> = []
+        if append {
+            expected.push_bytes(dst.data)
+            expected.push(delimiter)
+        }
+        expected.push_bytes(src.data)
+        transfer(mut dst, src, append, delimiter)
+        assert std.bytes.eq(dst.data, expected)
+        assert dst.terminated == src.terminated
+        trial += 1
+    }
+}
+
+test "seeded range and stepped selection agrees with arithmetic" (seed: u64) {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
+        let rng = std.rand.seeded(seed)
+        let input = new_input()
+        let pattern = Space { data: std.bytes.Bytes.new() }
+        let matcher = Matcher { programs: [], utf8: true }
+        let trial: u64 = 0
+        while trial < 16 {
+            let start = rng.below(12) + 1
+            let end = start + rng.below(5)
+            let state = RangeState {}
+            let step = Step { first: .Number(start), second: .Number(end), command: .Print }
+            let line: u64 = 1
+            while line <= 16 {
+                input.number = line
+                let selected = select_step(step, mut state, pattern, mut matcher, mut input, [], .Posix)?
+                assert selected == (line >= start && line <= end)
+                line += 1
+            }
+            let stride = rng.below(5) + 1
+            let first = rng.below(4)
+            let stepping = RangeState {}
+            let stepped = Step { first: .Step(first, stride), second: .All, command: .Print }
+            line = 1
+            while line <= 16 {
+                input.number = line
+                let selected = select_step(stepped, mut stepping, pattern, mut matcher, mut input, [], .Posix)?
+                assert selected == (line >= first && (line - first) % stride == 0)
+                line += 1
+            }
+            trial += 1
+        }
+    }
+}
+
+test "seeded field and byte scanning report first delimiters" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let safe = "abcXYZ019 .:+-_"
+    let trial: u64 = 0
+    while trial < 32 {
+        let raw = std.bytes.Bytes.with_capacity(32)
+        let count = rng.below(17)
+        for _ in 0..count { raw.push_byte(safe.byte(rng.below(safe.len()))) }
+        raw.push_byte('/')
+        raw.push_str("tail")
+        let text = raw.to_str()?
+        let at: u64 = 0
+        let field = scan_field(text, mut at, "/", .Pattern, .Posix)?
+        assert field == text[0..count]
+        assert at == count + 1
+        assert text[at..] == "tail"
+        let line = seeded_bytes(mut rng, 96)
+        let needle = rng.below(256).to_u8()
+        let found = std.bytes.find_byte(line, 0, line.len(), needle)
+        assert found <= line.len()
+        if found < line.len() {
+            assert line[found] == needle
+            for i in 0..found { assert line[i] != needle }
+        } else {
+            for byte in line { assert byte != needle }
+        }
+        trial += 1
+    }
+}
+
+test "steady-state kernel wrappers stay within zero budgets" {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
+        let script = Script { steps: [], expressions: [Expression { source: "[a-z]+" }] }
+        let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
+        defer free_regex()
+        let line = b"The quick brown fox jumps over the lazy dog 0123456789. The quick brown fox jumps over the lazy dog 0123456789."
+        let sub = Sub { regex: 1, replacement: std.bytes.of_str("<&>"), global: true }
+        let out = std.bytes.Bytes.with_capacity(4096)
+        assert substitute(mut matcher, sub, line, mut out) == 1
+        assert steady_substitute(mut matcher, sub, line, mut out) == 1
+
+        let src = Space { data: std.bytes.Bytes.with_capacity(128), terminated: false }
+        src.data.push_bytes(b"abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789!")
+        let dst = Space { data: std.bytes.Bytes.with_capacity(512) }
+        transfer(mut dst, src, false, '\n')
+        assert steady_transfer(mut dst, src, false, '\n') == src.data.len()
+        assert steady_transfer(mut dst, src, true, '\n') == src.data.len() * 2 + 1
+
+        let input = new_input()
+        let pattern = Space { data: std.bytes.Bytes.with_capacity(32) }
+        pattern.data.push_bytes(b"alpha")
+        let state = RangeState {}
+        let step = Step { first: .Regex(1), second: .All, command: .Print }
+        assert select_step(step, mut state, pattern, mut matcher, mut input, [], .Posix)?
+        assert steady_select_regex(pattern, mut matcher, mut input)
+
+        let text = r#"[a-z/]+\n/tail"#
+        let warm_at: u64 = 0
+        let warm_field = scan_field(text, mut warm_at, "/", .Pattern, .Posix) ?? ""
+        let scanned = steady_scan_field(text, "/")
+        assert scanned.0 == warm_field.len() && scanned.1 == warm_at
+
+        let scan_line = b"alpha beta gamma"
+        let warm_found = std.bytes.find_byte(scan_line, 0, scan_line.len(), ' ')
+        assert steady_scan_bytes(scan_line, ' ') == warm_found
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_translate(mapping: Translation, mut line: std.bytes.Bytes, mut out: std.bytes.Bytes)
+    requires out.cap() >= 4 * line.len() {
+    apply_translation(mapping, mut line, mut out)
+}
+
+test "steady-state precompiled translation stays within zero budgets" {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for utf8 in [false, true] {
+        let mapping = compile_translation(TranslationParts { from: "zyxwvutsrqponmlkjihgfedcba", to: "ZYXWVUTSRQPONMLKJIHGFEDCBA" }, utf8, false, .Posix)
+        let line = std.bytes.Bytes.new()
+        line.push_str("café zebra")
+        steady_translate(mapping, mut line, mut out)
+        assert std.bytes.eq(line, "CAFé ZEBRA")
+        if utf8 {
+            let scalar = compile_translation(TranslationParts { from: "é", to: "全" }, true, false, .Posix)
+            steady_translate(scalar, mut line, mut out)
+            assert std.bytes.eq(line, "CAF全 ZEBRA")
+        }
+    }
+}
