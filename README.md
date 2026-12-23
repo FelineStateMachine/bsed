@@ -148,3 +148,11 @@ Vendor dialects are useful references, not interchangeable test oracles.
 builds a pinned GNU reference and runs seven upstream sources plus seeded
 GNU/macOS comparisons. See [the runner guide](tests/upstream/README.md)
 for prerequisites, coverage, report format and limitations.
+
+For an optimized binary, use `blood build --release -o bsed`. `just perf-check`
+checks warmed allocation budgets and release CLI allocation scaling offline.
+`just bench --local` compares release builds against `0faf318`; `just bench`
+also uses GNU sed 4.10 and, on Darwin, macOS sed. See the
+[performance report](PERFORMANCE.md) for setup, measurements, compiler
+experiments and limitations. Ordinary regular-file `w` writes may be batched;
+use GNU mode `-u` when another process needs immediate visibility.
