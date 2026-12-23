@@ -44,12 +44,16 @@ OpenBSD extensions, and `-i` refuses final symlinks by default. See the
 
 ## Performance
 
-On an Apple M5 Pro, `bsed` ran `s/abc/xyz/g` on 200,000 lines at
-483.6 MiB/s compared with 133.6 MiB/s for GNU sed 4.10 and 79.6 MiB/s for
-macOS `/usr/bin/sed`.
-On a single line, median startup took 2.26 ms versus 2.13 ms for GNU sed and
-1.74 ms for macOS `sed`. See the [benchmarks](docs/performance.md) for all
-19 streaming workloads and memory use.
+On `s/abc/xyz/g` over 200,000 lines, a local source build of `bsed` reaches 628.4
+MiB/s on an Apple M5 Pro, compared with 132.4 MiB/s for GNU sed 4.10 and 71.1
+MiB/s for macOS `/usr/bin/sed`. On a Ryzen 9 6900HX on Linux, a generic-CPU
+cross-build of `bsed` reaches 454.8 MiB/s versus 95.6 MiB/s for GNU sed 4.10.
+
+On a single 6-byte line (`-n 1p`), `bsed` starts slower than the system and GNU
+binaries: 2.17 ms vs 2.07 ms (GNU) and 1.67 ms (macOS `/usr/bin/sed`) on Apple
+Silicon, and 1.21 ms vs 0.90 ms (GNU) on Linux. See
+[the benchmarks](docs/performance.md) for all 21 streaming workloads, short-input
+timings, memory footprint, allocation checks, and reproduction commands.
 
 ## Documentation
 

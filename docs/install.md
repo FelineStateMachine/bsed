@@ -8,13 +8,25 @@ Python 3.10+. Run these commands from the repository root. Tested on macOS
 ## Build and test
 
 Fetch the locked `regex` dependency (`--offline` verifies an existing cache) and
-build an optimized binary (`just build`, `just test`, and `just shim` all pass
-`--release`):
+build an optimized binary:
 
 ```sh
 blood pkg fetch
 blood build --release -o bsed
 ```
+
+That invocation uses Blood's standard release settings and preserves internal trap
+location metadata ("blame").
+
+The `just` recipes apply tighter release flags when building and testing.
+`just build`, `just test`, and `just shim` pass `--release --opt 2 --strip-blame`
+to Blood, plus `--lto full` on macOS:
+
+- `--opt 2` selects `-O2` code generation.
+- `--strip-blame` removes internal trap source-location metadata from the binary
+  to reduce executable size. It does not strip or change CLI error messages or
+  script diagnostics.
+- `--lto full` (macOS only) enables full link-time optimization across compilation units.
 
 Run the offline compiler, unit, CLI, and completion test suite with `just test`.
 
