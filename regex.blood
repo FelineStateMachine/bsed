@@ -1,0 +1,214 @@
+namespace bsed
+
+priv extern service Rx {
+    fn init_locale() = "bsed_rx_init_locale"
+    fn prepare(n: u64) -> bool = "bsed_rx_prepare"
+    fn add(source: [u8], extended: bool, insensitive: bool, allow_fold: bool) -> bool = "bsed_rx_add"
+    fn valid(index: u64, group: u64) -> bool = "bsed_rx_valid"
+    fn exec(index: u64, fold: bool, line: [u8], start: u64, mut pairs: [u64]) -> i32 = "bsed_rx_exec"
+    fn width(src: [u8]) -> u64 = "bsed_rx_width"
+    fn free() = "bsed_rx_free"
+}
+
+priv fn free_regex() needs { Rx } {
+    Rx.free()
+}
+
+priv fn last_group(replacement: [u8]) -> u64 {
+    let highest: u64 = 0
+    let at: u64 = 0
+    while at + 1 < replacement.len() {
+        if replacement[at] == '\\' {
+            at += 1
+            let c = replacement[at]
+            if c >= '1' && c <= '9' { highest = std.num.max(highest, (c - '0').to_u64()) }
+        }
+        at += 1
+    }
+    highest
+}
+
+// RE indices are shared by address and substitution instructions. Remember
+// the last one executed (including misses), not the last one in script order.
+priv struct Matcher {
+    last: u64 = 0
+    fold: bool = false
+    utf8: bool
+    byte_line: bool = false
+    programs: Vec<Option<Bre>>
+}
+
+priv fn compile_regex(script: Script, extended: bool, utf8: bool) -> Option<Matcher> needs { Rx } {
+    let programs: Vec<Option<Bre>> = []
+    if !Rx.prepare(script.expressions.len()) { return .None }
+    let allow_fold = for step in script.steps {
+        if step.command is .Substitute(sub) && sub.reuse_insensitive { break true }
+    } else { false }
+    for expr in script.expressions {
+        let source = script_bytes(expr.source, utf8)
+        if !Rx.add(source, extended, expr.insensitive, allow_fold) {
+            free_regex()
+            return .None
+        }
+        if std.os.macos() && !extended && !expr.insensitive {
+            programs.push(compile_bre(source))
+        } else {
+            programs.push(.None)
+        }
+    }
+    // Empty REs are resolved and checked at execution time.
+    for step in script.steps {
+        if step.command is .Substitute(sub) {
+            if sub.regex != 0 && !Rx.valid(sub.regex, last_group(sub.replacement)) {
+                free_regex()
+                return .None
+            }
+        }
+    }
+    .Some(Matcher { programs, utf8 })
+}
+
+priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: u64, mut pairs: [u64]) -> i32 needs { Rx } {
+    if index != 0 {
+        matcher.last = index
+        matcher.fold = false
+    }
+    if fold { matcher.fold = true }
+    let id = matcher.last
+    if id == 0 || id > matcher.programs.len() { return -1 }
+    if !matcher.fold && matcher.programs[id - 1] is .Some(program) {
+        // An all-ASCII subject has the same character boundaries in UTF-8.
+        // Check once per substitution, not once per global match.
+        if start == 0 {
+            matcher.byte_line = !matcher.utf8 || std.bytes.find_non_ascii(line, 0, line.len()) == line.len()
+        }
+        if matcher.byte_line {
+            if !Rx.valid(id, pairs.len() / 2 - 1) { return -1 }
+            return exec_bre(program, line, start, mut pairs)
+        }
+    }
+    Rx.exec(id, matcher.fold, line, start, mut pairs)
+}
+
+priv fn matches(mut matcher: Matcher, index: u64, line: [u8]) -> i32 needs { Rx } {
+    let pairs: [u64; 2] = [0, 0]
+    search(mut matcher, index, false, line, 0, mut pairs)
+}
+
+priv fn expand_replacement(replacement: [u8], line: [u8], pairs: [u64], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < replacement.len() {
+        let c = replacement[at]
+        at += 1
+        if c == '&' {
+            out.push_bytes(line[pairs[0]..pairs[1]])
+        } else if c == '\\' && at < replacement.len() {
+            let escaped = replacement[at]
+            at += 1
+            if escaped >= '0' && escaped <= '9' {
+                let slot = 2 * (escaped - '0').to_u64()
+                out.push_bytes(line[pairs[slot]..pairs[slot + 1]])
+            } else {
+                out.push_byte(escaped)
+            }
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn substitute(mut matcher: Matcher, sub: Sub, line: [u8], mut out: std.bytes.Bytes) -> i32 needs { Rx } {
+    out.clear()
+    let pairs: [u64; 20] = [0; 20]
+    let slots = 2 * (1 + last_group(sub.replacement))
+    let start: u64 = 0
+    let copied: u64 = 0
+    let occurrence: u64 = 0
+    let changed = false
+    let after_match = false
+    loop {
+        let status = search(mut matcher, sub.regex, sub.reuse_insensitive, line, start, mut pairs[..slots])
+        if status < 0 { return -1 }
+        if status == 0 { break }
+        let begin = pairs[0]
+        let end = pairs[1]
+        // Ignore an empty match immediately after a nonempty one, even
+        // when that occurrence was skipped. Otherwise count empty matches.
+        if begin != end || !after_match || begin != start {
+            occurrence += 1
+            if occurrence >= sub.occurrence {
+                out.push_bytes(line[copied..begin])
+                expand_replacement(sub.replacement, line, pairs, mut out)
+                copied = end
+                changed = true
+                if !sub.global { break }
+            }
+        }
+        if end == line.len() { break }
+        after_match = begin != end
+        start = if after_match { end } else { end + Rx.width(line[end..]) }
+    }
+    if !changed { return 0 }
+    out.push_bytes(line[copied..])
+    1
+}
+
+test "regex reuse follows execution, including failed addresses" {
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [
+            Expression { source: "(a)?(b)", insensitive: true },
+            Expression { source: "x" },
+        ] }
+        let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
+        let out = std.bytes.Bytes.new()
+        let sub = Sub { regex: 0, replacement: std.bytes.of_str("\\2[&]\\1\\&\\\\"), global: true }
+        assert matches(mut matcher, 0, "x") == -1
+        assert matches(mut matcher, 2, "x") == 1
+        assert matches(mut matcher, 1, "x") == 0
+        assert substitute(mut matcher, sub, "B ab", mut out) == 1
+        assert std.bytes.eq(out, "B[B]&\\ b[ab]a&\\")
+        assert matches(mut matcher, 2, "x") == 1
+        assert substitute(mut matcher, sub, "x", mut out) == -1
+        free_regex()
+    }
+}
+
+test "count empty matches, except immediately after a nonempty match" {
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [Expression { source: "a*" }] }
+        let .Some(matcher) = compile_regex(script, false, true) else { assert false; return }
+        let out = std.bytes.Bytes.new()
+        let sub = Sub { regex: 1, replacement: std.bytes.of_str("-"), global: true, occurrence: 2 }
+        assert substitute(mut matcher, sub, "aaa", mut out) == 0
+        assert substitute(mut matcher, sub, "aaabc", mut out) == 1
+        assert std.bytes.eq(out, "aaab-c-")
+        free_regex()
+    }
+}
+
+test "compile rejects missing captures and releases partial tables" {
+    provide { Rx } {
+        let script = Script {
+            expressions: [Expression { source: "\\(a\\)" }],
+            steps: [Step { command: .Substitute(Sub { regex: 1, replacement: std.bytes.of_str("\\2") }) }],
+        }
+        assert compile_regex(script, false, true) is .None
+        assert !Rx.valid(1, 0)
+        script.expressions.push(Expression { source: "[" })
+        assert compile_regex(script, false, true) is .None
+        assert !Rx.valid(1, 0)
+    }
+}
+
+test "BRE captures span internal newlines, not backing storage" {
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [Expression { source: "^\\(a.b\\)\nc$$" }] }
+        let .Some(matcher) = compile_regex(script, false, true) else { assert false; return }
+        let out = std.bytes.Bytes.new()
+        let sub = Sub { regex: 1, replacement: std.bytes.of_str("\\1\\\n&") }
+        let bytes = b"a\nb\nctail"
+        assert substitute(mut matcher, sub, bytes[..5], mut out) == 1
+        assert std.bytes.eq(out, "a\nb\na\nb\nc")
+        free_regex()
+    }
+}

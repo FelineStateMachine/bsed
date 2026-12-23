@@ -1,0 +1,168 @@
+namespace bsed
+
+// Only File owns its descriptor. Store the raw number between calls so we
+// can replace a finished operand without moving a linear Fd out of Input.
+@derive(Copy)
+priv enum Source {
+    Closed
+    Stdin
+    File(i32)
+}
+
+priv struct Input {
+    source: Source = .Closed
+    next: u64 = 0
+    buffer: std.bytes.Bytes
+    at: u64 = 0
+    terminated: bool = false
+    number: u64 = 0
+    failed: bool = false
+    utf8: bool = true
+}
+
+priv fn new_input() -> Input {
+    Input { buffer: std.bytes.Bytes.with_capacity(65536) }
+}
+
+priv fn finish_operand(mut input: Input) needs { std.sys.Fs, std.sys.Stdio } {
+    if input.source is .File(raw) {
+        try {
+            std.sys.Fs.close(move std.os.from_raw(raw))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bsed: closing input: ${kind.message()}")
+                input.failed = true
+            },
+        }
+    }
+    input.source = .Closed
+}
+
+priv fn close_input(mut input: Input) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    // On early exit leave a redirected regular file at the next line.
+    // Pipes and terminals need no special case: the seek simply fails.
+    if input.source is .Stdin && input.at < input.buffer.len() {
+        let unread = input.buffer.len() - input.at
+        let fd = std.os.from_raw(0)
+        let _ = fd.lseek(-unread.to_i64(), std.os.SEEK_CUR) ?? 0
+        let _ = std.os.into_raw(move fd)
+    }
+    finish_operand(mut input)
+}
+
+// Refill only when all buffered bytes are consumed. Never cross an operand
+// boundary in the middle of an unterminated line.
+priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } {
+    input.buffer.clear()
+    input.at = 0
+    let operands = if files.len() == 0 { 1 } else { files.len() }
+    loop {
+        if input.source is .Closed {
+            if partial || input.next == operands { return false }
+            input.next += 1
+        }
+        let path = if files.len() == 0 { "-" } else { files[input.next - 1] }
+        try {
+            if input.source is .Closed {
+                if path == "-" {
+                    input.source = .Stdin
+                } else {
+                    let fd = std.sys.Fs.open_os(os_path(path, input.utf8), .Read)?
+                    input.source = .File(std.os.into_raw(move fd))
+                }
+            }
+            let count = if input.source is .File(raw) {
+                let fd = std.os.from_raw(raw)
+                defer { let _ = std.os.into_raw(move fd) }
+                std.sys.Fs.read_some(fd, mut input.buffer)?
+            } else {
+                std.sys.Stdio.read_in(mut input.buffer)?
+            }
+            if count > 0 { return true }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bsed: ${os_path(path, input.utf8).display_safe()}: ${kind.message()}")
+                input.failed = true
+            },
+        }
+        finish_operand(mut input)
+    }
+}
+
+priv fn is_last(mut input: Input, files: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    input.at == input.buffer.len() && !refill(mut input, files, false)
+}
+
+priv fn read_line(mut input: Input, files: Vec<str>, mut data: std.bytes.Bytes) -> bool
+    needs { std.sys.Stdio, std.sys.Fs } {
+    data.clear()
+    input.terminated = false
+    while input.at < input.buffer.len() || refill(mut input, files, !data.is_empty()) {
+        let bytes = input.buffer.view_of()
+        let end = std.bytes.find_byte(bytes, input.at, bytes.len(), '\n')
+        data.push_bytes(bytes[input.at..end])
+        input.at = end
+        if end < bytes.len() {
+            input.at += 1
+            input.terminated = true
+            break
+        }
+    }
+    if !input.terminated && data.is_empty() { return false }
+    input.number += 1
+    true
+}
+
+test "lookahead skips empty files without joining or consuming lines" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("a", "a")?
+        std.sys.write_text("empty", "")?
+        std.sys.write_text("b", "\nb\r\n")?
+        let files: Vec<str> = ["a", "empty", "b", "empty"]
+        let input = new_input()
+        let data = std.bytes.Bytes.new()
+        assert read_line(mut input, files, mut data)
+        assert std.bytes.eq(data, "a") && !input.terminated
+        assert input.next == 1
+        assert !is_last(mut input, files)
+        assert !is_last(mut input, files)
+        assert input.number == 1 && !input.terminated
+        assert read_line(mut input, files, mut data)
+        assert data.is_empty() && input.terminated
+        assert read_line(mut input, files, mut data)
+        assert std.bytes.eq(data, "b\r") && input.terminated
+        assert is_last(mut input, files)
+        assert !read_line(mut input, files, mut data)
+        assert data.is_empty() && input.number == 3 && !input.failed
+    }
+}
+
+test "read through missing operands and keep a long unterminated line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let line = std.bytes.Bytes.zeroed(200000)
+        std.sys.Fs.write("long", line.into_vec())?
+        let files: Vec<str> = ["missing", "long"]
+        let input = new_input()
+        let data = std.bytes.Bytes.new()
+        assert read_line(mut input, files, mut data)
+        assert input.failed && !input.terminated && input.number == 1
+        assert data.len() == 200000 && is_last(mut input, files)
+    }
+}
+
+test "C locale opens raw byte names without confusing them with UTF-8" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes([255]), [254, '\n'])?
+        std.sys.write_text("ÿ", "other")?
+        let files: Vec<str> = ["ÿ", "Ã¿"]
+        let input = new_input()
+        input.utf8 = false
+        let data = std.bytes.Bytes.new()
+        assert read_line(mut input, files, mut data)
+        assert std.bytes.eq(data, [254]) && input.terminated
+        assert read_line(mut input, files, mut data)
+        assert std.bytes.eq(data, "other") && !input.terminated
+        assert is_last(mut input, files) && !input.failed
+    }
+}

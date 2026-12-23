@@ -1,0 +1,135 @@
+namespace bsed
+
+// An input terminator is not part of pattern space. H and G insert an
+// internal LF even when the destination is empty, then inherit the source's
+// terminator. Keep that distinction through copies and exchanges.
+priv struct Space {
+    data: std.bytes.Bytes
+    terminated: bool = true
+}
+
+priv fn transfer(mut dst: Space, src: Space, append: bool) {
+    if append { dst.data.push_byte('\n') } else { dst.data.clear() }
+    dst.data.push_bytes(src.data)
+    dst.terminated = src.terminated
+}
+
+priv struct Output {
+    data: std.bytes.Bytes
+    pending_lf: bool = false
+    queued: Vec<u64>
+    utf8: bool
+}
+
+priv fn flush_output(mut out: Output) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !out.data.is_empty() {
+        std.sys.Stdio.write_out(out.data)?
+        out.data.clear()
+    }
+}
+
+priv fn separate(mut out: Output) {
+    if out.pending_lf {
+        out.data.push_byte('\n')
+        out.pending_lf = false
+    }
+}
+
+priv fn emit(mut out: Output, line: [u8], terminated: bool) {
+    separate(mut out)
+    out.data.push_bytes(line)
+    if terminated { out.data.push_byte('\n') }
+    out.pending_lf = !terminated
+}
+
+// r is deliberately opened at queue drain, not when the command executes.
+// A missing or unreadable rfile contributes no output and no diagnostic.
+priv fn copy_file(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = try { std.sys.Fs.open_os(os_path(path, out.utf8), .Read)? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    separate(mut out)
+    loop {
+        let n = std.sys.Fs.read_some(fd, mut out.data) ?? 0
+        if n == 0 { break }
+        if out.data.len() >= 65536 { flush_output(mut out)? }
+    }
+}
+
+priv fn drain_queue(script: Script, mut out: Output) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..out.queued.len() {
+        let pc = out.queued[i]
+        match script.steps[pc].command {
+            .Append(text) => emit(mut out, text, true),
+            .Read(path) => copy_file(path, mut out)?,
+            _ => {},
+        }
+    }
+    out.queued.clear()
+}
+
+// The same pathname in w and s///w denotes one open stream. Open them all
+// before the first input read, even when no line will select the command.
+priv struct Destination {
+    path: str
+    raw: i32
+    pending_lf: bool = false
+}
+
+priv fn open_destination(path: str, utf8: bool, mut files: Vec<Destination>) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    if path.is_empty() { return true }
+    for dest in files {
+        if dest.path == path { return true }
+    }
+    // O_APPEND also coordinates distinct names for the same underlying file.
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_APPEND
+    let name = os_path(path, utf8)
+    // Mode 0666 before applying the process umask.
+    let fd = try { std.os.open_bytes(name.view_of(), flags, 438)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: ${err.message()}")
+            return false
+        },
+    }
+    files.push(Destination { path: path.clone(), raw: std.os.into_raw(move fd) })
+    true
+}
+
+priv fn prepare_files(script: Script, utf8: bool, mut files: Vec<Destination>) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    for step in script.steps {
+        let ok = match step.command {
+            .Write(path) => open_destination(path, utf8, mut files),
+            .Substitute(sub) => open_destination(sub.write, utf8, mut files),
+            _ => true,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn write_pattern(path: str, pattern: Space, mut files: Vec<Destination>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dest in mut files {
+        if dest.path != path { continue }
+        let fd = std.os.from_raw(dest.raw)
+        defer { let _ = std.os.into_raw(move fd) }
+        if dest.pending_lf { std.sys.Fs.write_all(fd, "\n")? }
+        std.sys.Fs.write_all(fd, pattern.data)?
+        if pattern.terminated { std.sys.Fs.write_all(fd, "\n")? }
+        dest.pending_lf = !pattern.terminated
+        return
+    }
+}
+
+priv fn close_destinations(files: Vec<Destination>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok = true
+    for dest in files {
+        try { std.sys.Fs.close(move std.os.from_raw(dest.raw))? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bsed: ${dest.path}: ${kind.message()}")
+                ok = false
+            },
+        }
+    }
+    ok
+}

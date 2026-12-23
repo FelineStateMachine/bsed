@@ -1,0 +1,166 @@
+namespace bsed
+
+extern service Characters {
+    fn mblen(bytes: [u8]) -> i32 = "mblen"
+    fn printable(cp: u32) -> i32 = "iswprint"
+}
+
+// Probe LC_CTYPE after setlocale: C rejects this sequence, UTF-8 consumes both bytes.
+priv fn utf8_locale() -> bool needs { Characters } {
+    Characters.mblen("é") == 2
+}
+
+priv fn translate_bytes(line: [u8], from: [u8], to: [u8], mut out: std.bytes.Bytes) {
+    let table: [u8; 256] = [0; 256]
+    for i in 0..256 { table[i] = i.to_u8() }
+    for i in 0..from.len() { table[from[i].to_u64()] = to[i] }
+    for b in line { out.push_byte(table[b.to_u64()]) }
+}
+
+priv fn translate_utf8(line: [u8], from: str, to: str, mut out: std.bytes.Bytes) {
+    // Unlike byte translation, a replacement may change the encoded length.
+    let table: Map<u32, u32> = Map.new()
+    let at: u64 = 0
+    for c in from.chars() {
+        let key: u32 = c
+        let replacement = std.text.decode_char(to, at)
+        let value: u32 = replacement.c
+        // POSIX leaves duplicate sources undefined; GNU uses the first in UTF-8.
+        if !table.contains(key) { table.insert(key, value) }
+        at += replacement.len
+    }
+    at = 0
+    while at < line.len() {
+        let d = std.bytes.decode_utf8_at(line, at) catch {
+            std.Malformed { .. } => {
+                out.push_byte(line[at])
+                at += 1
+                continue
+            }
+        }
+        let cp: u32 = d.c
+        out.push_scalar(table.get(cp) ?? cp)
+        at += d.len
+    }
+}
+
+priv fn translate(line: [u8], from: str, to: str, mut out: std.bytes.Bytes) needs { Characters } {
+    out.clear()
+    if utf8_locale() {
+        translate_utf8(line, from, to, mut out)
+    } else {
+        translate_bytes(line, decode_bytes(from), decode_bytes(to), mut out)
+    }
+}
+
+priv fn list_escape(b: u8) -> u8 {
+    match b {
+        '\\' => '\\',
+        7 => 'a',
+        8 => 'b',
+        '\t' => 't',
+        11 => 'v',
+        12 => 'f',
+        '\r' => 'r',
+        _ => 0,
+    }
+}
+
+// Reserve column 70 for the continuation backslash or final dollar sign.
+priv fn list_fold(mut column: u64, width: u64, mut out: std.bytes.Bytes) {
+    if column + width >= 70 {
+        out.push_str("\\\n")
+        column = 0
+    }
+    column += width
+}
+
+priv fn list_line(line: [u8], mut out: std.bytes.Bytes) needs { Characters } {
+    let utf8 = utf8_locale()
+    let column: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let b = line[at]
+        // Only try decoding a potential lead byte. Nonprintable characters
+        // and malformed input fall through to one octal escape per byte.
+        if b >= 194 && utf8 {
+            if (try std.bytes.decode_utf8_at(line, at)) is .Ok(d) {
+                if Characters.printable(d.c) != 0 {
+                    list_fold(mut column, 1, mut out)
+                    out.push_bytes(line[at..at + d.len])
+                    at += d.len
+                    continue
+                }
+            }
+        }
+        // The l command marks the end of *each* line. LF is not one
+        // of its named escapes, even in a multiline pattern space.
+        if b == '\n' {
+            out.push_str("$$\n")
+            column = 0
+            at += 1
+            continue
+        }
+        let escape = list_escape(b)
+        if escape != 0 {
+            list_fold(mut column, 2, mut out)
+            out.push_byte('\\')
+            out.push_byte(escape)
+        } else if b >= ' ' && b <= '~' {
+            list_fold(mut column, 1, mut out)
+            out.push_byte(b)
+        } else {
+            list_fold(mut column, 4, mut out)
+            out.push_byte('\\')
+            out.push_byte('0' + b / 64)
+            out.push_byte('0' + b / 8 % 8)
+            out.push_byte('0' + b % 8)
+        }
+        at += 1
+    }
+    out.push_str("$$\n")
+}
+
+test "list appends, names controls, and escapes binary data in octal" {
+    provide { Characters } {
+        let out = std.bytes.Bytes.new()
+        list_line("", mut out)
+        let bytes: [u8; 15] = [7, 8, 9, 10, 11, 12, 13, '\\', '$', ' ', 0, 31, 127, 128, 255]
+        list_line(bytes, mut out)
+        assert std.bytes.eq(out, "$$\n\\a\\b\\t$$\n\\v\\f\\r\\\\$$ \\000\\037\\177\\200\\377$$\n")
+    }
+}
+
+test "list folds before a whole escape and reserves a column for the marker" {
+    provide { Characters } {
+        let out = std.bytes.Bytes.new()
+        let prefix = "012345678901234567890123456789012345678901234567890123456789012345"
+        list_line("${prefix}x\t", mut out)
+        list_line("${prefix}xx\t", mut out)
+        list_line("${prefix}\x01", mut out)
+        assert std.bytes.eq(out, "${prefix}x\\t$$\n${prefix}xx\\\n\\t$$\n${prefix}\\\n\\001$$\n")
+    }
+}
+
+test "translation clears output and maps embedded newlines without cascading" {
+    provide { Characters } {
+        let out = std.bytes.Bytes.new()
+        out.push_str("old")
+        translate("abc\nd", "ab\n", "b\na", mut out)
+        assert std.bytes.eq(out, "b\ncad")
+    }
+}
+
+test "translation uses bytes in C and scalars in UTF-8" {
+    let out = std.bytes.Bytes.new()
+    translate_bytes("éê", "éê", "öō", mut out)
+    assert std.bytes.eq(out, "Ŷō")
+    out.clear()
+    translate_utf8("aé🙂x", "aé🙂", "語🙂a", mut out)
+    assert std.bytes.eq(out, "語🙂ax")
+    out.clear()
+    let line: [u8; 5] = [255, 'a', 0, 195, 195]
+    translate_utf8(line, "a", "z", mut out)
+    let expected: [u8; 5] = [255, 'z', 0, 195, 195]
+    assert std.bytes.eq(out, expected)
+}

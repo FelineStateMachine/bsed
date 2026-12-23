@@ -1,0 +1,193 @@
+namespace bsed
+
+priv struct Options {
+    quiet: bool
+    extended: bool
+    script: str
+    files: Vec<str>
+}
+
+priv fn append_script_file(path: std.path.OsPath, mut script: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_dash() {
+        while std.sys.Stdio.read_in(mut script)? > 0 {}
+    } else {
+        std.sys.Fs.read_into_os(path, mut script)?
+    }
+}
+
+priv fn options(args: Vec<str>) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
+    parse_options(args, true)
+}
+
+priv fn cli_options(utf8: bool) -> Option<Options> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    if utf8 { return options(std.os.args()) }
+    byte_options(std.os.args_bytes())
+}
+
+priv fn byte_options(raw: Vec<std.bytes.Bytes>) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
+    let args: Vec<str> = []
+    for arg in raw { args.push(encode_bytes(arg)) }
+    parse_options(args, false)
+}
+
+priv fn parse_options(args: Vec<str>, utf8: bool) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
+    let quiet = false
+    let extended = false
+    let script = std.bytes.Bytes.new()
+    let has_script = false
+    let after_e = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg.len() < 2 || arg.byte(0) != '-' { break }
+        i += 1
+        if arg == "--" { break }
+        let at: u64 = 1
+        while at < arg.len() {
+            let flag = arg.byte(at)
+            at += 1
+            if flag == 'n' { quiet = true; continue }
+            if flag == 'E' { extended = true; continue }
+            if flag != 'e' && flag != 'f' {
+                std.sys.Stdio.eprintln("bsed: invalid option: ${os_path(arg, utf8).display_safe()}")
+                return .None
+            }
+            let value = if at < arg.len() {
+                arg[at..].clone()
+            } else {
+                if i == args.len() {
+                    std.sys.Stdio.eprintln("bsed: missing argument for $arg")
+                    return .None
+                }
+                i += 1
+                args[i - 1].clone()
+            }
+            // POSIX inserts a newline only after -e, even for empty additions.
+            if after_e { script.push_byte('\n') }
+            has_script = true
+            after_e = flag == 'e'
+            if after_e {
+                script.push_str(value)
+            } else {
+                let path = os_path(value, utf8)
+                try {
+                    if utf8 {
+                        append_script_file(path, mut script)?
+                    } else {
+                        // Match the one-scalar-per-byte representation of -e arguments.
+                        let raw = std.bytes.Bytes.new()
+                        append_script_file(path, mut raw)?
+                        script.push_str(encode_bytes(raw))
+                    }
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("bsed: cannot read script file: ${path.display_safe()}")
+                        return .None
+                    },
+                }
+            }
+            break
+        }
+    }
+    if !has_script {
+        if i == args.len() {
+            std.sys.Stdio.eprintln("usage: bsed [-En] SCRIPT [FILE...] | bsed [-En] (-e SCRIPT | -f SCRIPT_FILE)... [FILE...]")
+            return .None
+        }
+        script.push_str(args[i])
+        i += 1
+    }
+    let text = try { std.bytes.Bytes.into_str(move script)? } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bsed: script is not valid UTF-8")
+            return .None
+        },
+    }
+    if text.starts_with("#n") { quiet = true }
+    let files: Vec<str> = []
+    while i < args.len() {
+        files.push(args[i].clone())
+        i += 1
+    }
+    .Some(Options { quiet, extended, script: text, files })
+}
+
+test "options stop at the first operand or double dash" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        let .Some(a) = options(["p", "-n", "--", "-"]) else { assert false; return }
+        assert !a.quiet && !a.extended && a.script == "p"
+        assert a.files.len() == 3 && a.files[0] == "-n" && a.files[1] == "--" && a.files[2] == "-"
+        let .Some(b) = options(["-En", "--", "-p", "-E"]) else { assert false; return }
+        assert b.quiet && b.extended && b.script == "-p"
+        assert b.files.len() == 1 && b.files[0] == "-E"
+        let .Some(c) = options(["-e", "--", "-", "-n"]) else { assert false; return }
+        assert !c.quiet && c.script == "--" && c.files.len() == 2
+    }
+}
+
+test "script separators depend on the previous option, not the last byte" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.write_text("first", "s/a/")?
+        std.sys.write_text("-second", "b/")?
+        let .Some(a) = options(["-nEep\n", "-ffirst", "-f", "-second", "-eg", "-e", "", "-ep"]) else { assert false; return }
+        assert a.quiet && a.extended && a.files.is_empty()
+        assert a.script == "p\n\ns/a/b/g\n\np"
+        let .Some(b) = options(["-e", "", "--", "-f"]) else { assert false; return }
+        assert b.script == "" && b.files.len() == 1 && b.files[0] == "-f"
+    }
+}
+
+test "only initial #n suppresses output and only -f - reads stdin" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("#no output\np")
+        let .Some(a) = options(["-e", "", "-e#n"]) else { assert false; return }
+        assert !a.quiet && std.sys.Stdio.Capture.stdin_left() > 0
+        let .Some(b) = options(["-f", "-", "input"]) else { assert false; return }
+        assert b.quiet && b.script == "#no output\np" && b.files[0] == "input"
+        assert std.sys.Stdio.Capture.stdin_left() == 0
+    }
+}
+
+test "option errors emit diagnostics" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        assert options([]) is .None
+        assert options(["-nE", "--"]) is .None
+        assert options(["-nX", "p"]) is .None
+        assert options(["-ne"]) is .None
+        assert options(["-f"]) is .None
+        let errors = std.sys.Stdio.Capture.stderr_text()?
+        assert errors.contains("usage:") && errors.contains("-nX")
+        assert errors.contains("-ne") && errors.contains("-f")
+        assert options(["-fnot-found"]) is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not-found")
+        std.sys.Stdio.Capture.feed([255])
+        assert options(["-f-"]) is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("UTF-8")
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "C locale preserves positional script bytes and file operands" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let args: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec([255, 195, 169]), std.bytes.Bytes.from_vec([128])]
+        let .Some(a) = byte_options(args) else { assert false; return }
+        assert a.script == "ÿÃ©" && a.files.len() == 1 && a.files[0] == "\u{80}"
+    }
+}
+
+test "C locale mixes raw -e, -f and stdin scripts in order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes([255]), [195, 169, 254])?
+        std.sys.Stdio.Capture.feed([253])
+        let args: Vec<std.bytes.Bytes> = [
+            std.bytes.Bytes.from_vec(['-', 'e', 255]),
+            std.bytes.Bytes.from_vec(['-', 'f', 255]),
+            std.bytes.Bytes.from_vec(['-', 'f', '-']),
+            std.bytes.Bytes.from_vec(['-', 'e']),
+            std.bytes.Bytes.from_vec([195, 169]),
+        ]
+        let .Some(a) = byte_options(args) else { assert false; return }
+        assert a.script == "ÿ\nÃ©þýÃ©"
+    }
+}

@@ -1,108 +1,128 @@
 namespace bsed
 
-// An input terminator is not part of pattern space. H and G insert an
-// internal LF even when the destination is empty, then inherit the source's
-// terminator. Keep that distinction through copies and exchanges.
-priv struct Space {
-    data: std.bytes.Bytes
-    terminated: bool = true
+// Read only when a command actually needs more input. This also ensures that
+// queued r files are observed after prior w commands, and before the read.
+priv fn before_read(script: Script, input: Input, mut out: Output)
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if !out.queued.is_empty() { drain_queue(script, mut out)? }
+    if out.data.len() >= 65536 || input.at == input.buffer.len() { flush_output(mut out)? }
 }
 
-priv fn transfer(mut dst: Space, src: Space, append: bool) {
-    if append { dst.data.push_byte('\n') } else { dst.data.clear() }
-    dst.data.push_bytes(src.data)
-    dst.terminated = src.terminated
-}
-
-priv struct Output {
-    data: std.bytes.Bytes
-    pending_lf: bool = false
-}
-
-priv fn emit(mut out: Output, pattern: Space) {
-    if out.pending_lf { out.data.push_byte('\n') }
-    out.data.push_bytes(pattern.data)
-    if pattern.terminated { out.data.push_byte('\n') }
-    out.pending_lf = !pattern.terminated
-}
-
-priv fn selected(address: Address, number: u64, last: bool) -> bool {
-    match address {
-        .All => true,
-        .Number(n) => n == number,
-        .Last => last,
-        .Range(first, end) => number == first || (number > first && number <= end),
-        .ThroughLast(first) => number >= first,
-    }
-}
-
-// At a read boundary, a matching d or q can end the cycle before the
-// first '$'. Don't wait for more input in that case (e.g. '1q;$p').
-priv fn needs_lookahead(script: Script, number: u64) -> bool {
-    if !script.needs_last { return false }
-    for step in script.steps {
-        if step.address is .Last { return true }
-        if (step.command is .Delete | .Quit) && selected(step.address, number, false) {
-            return false
-        }
-    }
-    false
-}
-
-priv fn replace(line: [u8], old: str, replacement: str, global: bool, mut out: std.bytes.Bytes) {
-    out.clear()
-    let at: u64 = 0
-    while at < line.len() {
-        let hit = std.bytes.find(line, at, line.len(), old)
-        if hit == line.len() { break }
-        out.push_bytes(line[at..hit])
-        out.push_str(replacement)
-        at = hit + old.len()
-        if !global { break }
-    }
-    out.push_bytes(line[at..])
-}
-
-// Return true for q. Unlike d, q still performs the automatic print.
-priv fn cycle(script: Script, quiet: bool, number: u64, last: bool, mut pattern: Space,
-              mut hold: Space, mut scratch: std.bytes.Bytes, mut out: Output) -> bool {
-    let quit = for step in script.steps {
-        if !selected(step.address, number, last) { continue }
-        match step.command {
-            .Empty => {},
-            .Print => emit(mut out, pattern),
-            .Delete => return false,
-            .Quit => break true,
-            .Hold => transfer(mut hold, pattern, false),
-            .HoldAppend => transfer(mut hold, pattern, true),
-            .Get => transfer(mut pattern, hold, false),
-            .GetAppend => transfer(mut pattern, hold, true),
-            .Exchange => std.mem.swap(mut pattern, mut hold),
-            .Substitute(old, replacement, global) => {
-                replace(pattern.data, old, replacement, global, mut scratch)
-                std.mem.swap(mut pattern.data, mut scratch)
-            },
-        }
-    } else { false }
-    if !quiet { emit(mut out, pattern) }
-    // GNU sed 4.10 flushes a pending line separator on q, even with -n.
-    if quit && out.pending_lf { out.data.push_byte('\n') }
-    quit
-}
-
-test "quit before a last-line test does not require another read" {
-    let .Some(script) = parse("1q;$$p") else { assert false; return }
-    assert !needs_lookahead(script, 1)
-    assert needs_lookahead(script, 2)
-}
-
-test "GNU q terminates an explicit print on an incomplete final line" {
-    let .Some(script) = parse("p;q") else { assert false; return }
-    let pattern = Space { data: std.bytes.Bytes.new(), terminated: false }
-    pattern.data.push_str("tail")
+priv fn execute(script: Script, opts: Options, mut matcher: Matcher, mut input: Input, mut files: Vec<Destination>, mut out: Output)
+    needs { std.sys.Stdio, std.sys.Fs, Rx, Characters } fails { std.sys.IoError, RegexError } {
+    let pattern = Space { data: std.bytes.Bytes.new() }
     let hold = Space { data: std.bytes.Bytes.new() }
     let scratch = std.bytes.Bytes.new()
-    let out = Output { data: std.bytes.Bytes.new() }
-    assert cycle(script, true, 1, true, mut pattern, mut hold, mut scratch, mut out)
-    assert std.bytes.eq(out.data, "tail\n")
+    let ranges: Vec<bool> = []
+    for _step in script.steps { ranges.push(false) }
+    loop {
+        before_read(script, input, mut out)?
+        if !read_line(mut input, opts.files, mut pattern.data) { return }
+        pattern.terminated = input.terminated
+        let changed = false
+        let pc: u64 = 0
+        let deleted = false
+        while pc < script.steps.len() {
+            if out.data.len() >= 65536 { flush_output(mut out)? }
+            let step = script.steps[pc]
+            // A $ address may block on lookahead. Publish earlier output
+            // first, without draining a/r until a command requests input.
+            if input.at == input.buffer.len() && (step.first is .Last || step.second is .Last) {
+                flush_output(mut out)?
+            }
+            let active = ranges[pc]
+            let selected = select_step(step, mut active, pattern, mut matcher, mut input, opts.files)?
+            ranges[pc] = active
+            pc += 1
+            if !selected {
+                if step.command is .Group(target) { pc = target }
+                continue
+            }
+            match step.command {
+                .Label | .Group(_) => {},
+                .Branch(target) => pc = target,
+                .Test(target) => {
+                    if changed { pc = target }
+                    changed = false
+                },
+                .Print => emit(mut out, pattern.data, pattern.terminated),
+                .FirstPrint => {
+                    let bytes = pattern.data.view_of()
+                    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+                    emit(mut out, bytes[..end], end < bytes.len() || pattern.terminated)
+                },
+                .Delete => {
+                    deleted = true
+                    break
+                },
+                .FirstDelete => {
+                    let bytes = pattern.data.view_of()
+                    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+                    if end == bytes.len() { deleted = true; break }
+                    pattern.data.consume(end + 1)
+                    pc = 0
+                },
+                .Quit => {
+                    // POSIX Issue 8 schedules a/r before executing q.
+                    drain_queue(script, mut out)?
+                    if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
+                    separate(mut out)
+                    return
+                },
+                .Next => {
+                    if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
+                    before_read(script, input, mut out)?
+                    if !read_line(mut input, opts.files, mut pattern.data) { return }
+                    pattern.terminated = input.terminated
+                    changed = false
+                },
+                .NextAppend => {
+                    before_read(script, input, mut out)?
+                    // POSIX N at EOF does not auto-print the old pattern space.
+                    if !read_line(mut input, opts.files, mut scratch) { return }
+                    pattern.data.push_byte('\n')
+                    pattern.data.push_bytes(scratch)
+                    pattern.terminated = input.terminated
+                    changed = false
+                },
+                .Hold => transfer(mut hold, pattern, false),
+                .HoldAppend => transfer(mut hold, pattern, true),
+                .Get => transfer(mut pattern, hold, false),
+                .GetAppend => transfer(mut pattern, hold, true),
+                .Exchange => std.mem.swap(mut pattern, mut hold),
+                .LineNumber => {
+                    separate(mut out)
+                    out.data.push_u64(input.number)
+                    out.data.push_byte('\n')
+                },
+                .List => {
+                    separate(mut out)
+                    list_line(pattern.data, mut out.data)
+                },
+                .Append(_) | .Read(_) => out.queued.push(pc - 1),
+                .Insert(text) => emit(mut out, text, true),
+                .Change(text) => {
+                    if !active || step.invert { emit(mut out, text, true) }
+                    deleted = true
+                    break
+                },
+                .Write(path) => write_pattern(path, pattern, mut files)?,
+                .Translate(from, to) => {
+                    translate(pattern.data, from, to, mut scratch)
+                    std.mem.swap(mut pattern.data, mut scratch)
+                },
+                .Substitute(sub) => {
+                    let status = substitute(mut matcher, sub, pattern.data, mut scratch)
+                    if status < 0 { fail RegexError {} }
+                    if status == 1 {
+                        changed = true
+                        std.mem.swap(mut pattern.data, mut scratch)
+                        if sub.print { emit(mut out, pattern.data, pattern.terminated) }
+                        if !sub.write.is_empty() { write_pattern(sub.write, pattern, mut files)? }
+                    }
+                },
+            }
+        }
+        if !deleted && !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
+    }
 }

@@ -1,0 +1,122 @@
+namespace bsed
+
+// All cursor offsets are byte offsets on character boundaries. A delimiter,
+// unlike a command verb, need not be ASCII.
+priv fn delimiter(text: str, mut at: u64) -> str fails { std.Malformed } {
+    if at == text.len() || text.byte(at) == '\n' || text.byte(at) == '\\' {
+        fail std.Malformed { at }
+    }
+    let start = at
+    at += std.text.decode_char(text, at).len
+    text[start..at].clone()
+}
+
+@derive(Copy)
+priv enum Field {
+    Pattern
+    Replacement
+    Translation
+    Text
+}
+
+// In a replacement, leave references and quoted & and backslash for the
+// expander. In a pattern, leave RE quoting to the regular expression engine.
+priv fn quoted(mut out: str, ch: str, sep: str, kind: Field) {
+    if ch == sep && !(kind is .Translation && ch == "n") {
+        if kind is .Replacement && ch == "&" { out.push("\\") }
+        if kind is .Pattern {
+            // Like GNU and BSD, let an escaped dot delimiter act as a wildcard.
+            if "*^$[".contains(ch) { out.push("\\") }
+            if "()+?{}|".contains(ch) {
+                out.push("[")
+                out.push(ch)
+                out.push("]")
+                return
+            }
+        }
+        out.push(ch)
+    } else if ch == "n" || ch == "\n" {
+        out.push("\n")
+    } else if kind is .Pattern {
+        out.push("\\")
+        out.push(ch)
+    } else if kind is .Replacement && "&\\0123456789".contains(ch) {
+        out.push("\\")
+        out.push(ch)
+    } else if ch == "t" {
+        out.push("\t")
+    } else if ch == "r" {
+        out.push("\r")
+    } else {
+        out.push(ch)
+    }
+}
+
+// Stop before the newline for a/c/i, after the closing delimiter otherwise.
+// Inside [...] the initial ] is data, and [:...:], [. ... .] and [=...=]
+// have their own closing brackets. None of these can terminate the RE.
+priv fn field(text: str, mut at: u64, sep: str, kind: Field) -> str fails { std.Malformed } {
+    let out = ""
+    let bracket = false
+    let nested: u8 = 0
+    while at < text.len() {
+        let start = at
+        let b = text.byte(at)
+        if b == '\n' { break }
+        at += std.text.decode_char(text, at).len
+        // Backslash is ordinary inside brackets, even before a delimiter,
+        // a nested class opener, or the closing mark of a collating symbol.
+        if !bracket && b == '\\' {
+            if at == text.len() { fail std.Malformed { at } }
+            let escaped = at
+            at += std.text.decode_char(text, at).len
+            quoted(mut out, text[escaped..at], sep, kind)
+            continue
+        }
+        if !bracket && text[start..at] == sep { return out }
+        if kind is .Pattern {
+            if !bracket && b == '[' {
+                bracket = true
+                if at < text.len() && text.byte(at) == '^' { at += 1 }
+                if at < text.len() && text.byte(at) == ']' { at += 1 }
+            } else if nested != 0 {
+                if b == nested && at < text.len() && text.byte(at) == ']' {
+                    nested = 0
+                    at += 1
+                }
+            } else if bracket && b == '[' && at < text.len() {
+                let mark = text.byte(at)
+                if mark == ':' || mark == '.' || mark == '=' {
+                    nested = mark
+                    at += 1
+                }
+            } else if b == ']' {
+                bracket = false
+            }
+        }
+        out.push(text[start..at])
+    }
+    if kind is .Text { return out }
+    fail std.Malformed { at }
+}
+
+priv fn translation(text: str, mut at: u64) -> Command fails { std.Malformed } {
+    let sep = delimiter(text, mut at)?
+    let from = field(text, mut at, sep, .Translation)?
+    let to = field(text, mut at, sep, .Translation)?
+    .Translate(from, to)
+}
+
+test "bracket backslashes are literal and do not hide nested syntax" {
+    for pattern in [r#"[\n]"#, r#"[\/]"#, r#"[\[:digit:]/]"#, r#"[\[.a.]/]"#, r#"[\[=a=]/]"#, r#"[[.\.]/]"#] {
+        let script = parse_script("s/${pattern}/X/g", true)?
+        assert script.expressions[0].source == pattern
+    }
+}
+
+test "quoted dot delimiter keeps its RE meaning, not in replacements" {
+    let script = parse_script(r#"\.\..s.a\.b.\.."#, true)?
+    assert script.expressions[0].source == "."
+    assert script.expressions[1].source == "a.b"
+    assert script.steps[0].command is .Substitute(sub) && std.bytes.eq(sub.replacement, ".")
+}

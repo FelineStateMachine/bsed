@@ -1,68 +1,55 @@
 namespace bsed
 
-priv fn run(script: Script, quiet: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let input = std.bytes.Bytes.new()
-    let out = Output { data: std.bytes.Bytes.new() }
-    let pattern = Space { data: std.bytes.Bytes.new() }
-    let hold = Space { data: std.bytes.Bytes.new() }
-    let scratch = std.bytes.Bytes.new()
-    let number: u64 = 0
-    let scanned: u64 = 0
-    loop {
-        let eof = std.sys.Stdio.read_in(mut input)? == 0
-        let bytes = input.view_of()
-        let start: u64 = 0
-        while start < bytes.len() {
-            let end = std.bytes.find_byte(bytes, scanned, bytes.len(), '\n')
-            scanned = end
-            if end == bytes.len() && !eof { break }
-            let next = if end < bytes.len() { end + 1 } else { end }
-            // Only '$' needs lookahead. In particular, '1q' must not wait for EOF.
-            if !eof && next == bytes.len() && needs_lookahead(script, number + 1) { break }
-            number += 1
-            pattern.data.clear()
-            pattern.data.push_bytes(bytes[start..end])
-            pattern.terminated = end < bytes.len()
-            if cycle(script, quiet, number, eof && next == bytes.len(),
-                     mut pattern, mut hold, mut scratch, mut out) {
-                std.sys.Stdio.write_out(out.data)?
-                return
-            }
-            // A tiny input line can print a very large hold space.
-            if out.data.len() >= 65536 {
-                std.sys.Stdio.write_out(out.data)?
-                out.data.clear()
-            }
-            start = next
-            scanned = next
-        }
-        if !out.data.is_empty() { std.sys.Stdio.write_out(out.data)? }
-        if eof { return }
-        out.data.clear()
-        input.consume(start)
-        scanned -= start
-    }
-}
-
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    let args = std.os.args()
-    let quiet = args.len() > 0 && args[0] == "-n"
-    let index: u64 = if quiet { 1 } else { 0 }
-    if args.len() != index + 1 {
-        std.sys.Stdio.eprintln("usage: bsed [-n] SCRIPT")
-        return 1
-    }
-    let .Some(script) = parse(args[index]) else {
-        std.sys.Stdio.eprintln("bsed: invalid or unsupported script")
-        return 1
-    }
-    try {
-        run(script, quiet)?
+priv fn run(script: Script, opts: Options, mut matcher: Matcher, mut files: Vec<Destination>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters } {
+    let input = new_input()
+    input.utf8 = utf8_locale()
+    let out = Output { data: std.bytes.Bytes.new(), queued: [], utf8: input.utf8 }
+    let status: u8 = try {
+        execute(script, opts, mut matcher, mut input, mut files, mut out)?
+        flush_output(mut out)?
         0
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("bsed: input/output error")
+        RegexError { .. } => {
+            std.sys.Stdio.eprintln("bsed: regular expression failed or no previous regular expression")
+            1
+        },
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bsed: output: ${kind.message()}")
             2
         },
+    }
+    close_input(mut input)
+    if input.failed { 2 } else { status }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    provide { Rx, Characters } {
+        Rx.init_locale()
+        let utf8 = utf8_locale()
+        let .Some(opts) = cli_options(utf8) else { return 1 }
+        let script = try { parse_script(opts.script, utf8)? } catch {
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("bsed: invalid script near offset $at")
+                return 1
+            },
+        }
+        for step in script.steps {
+            if step.command is .Translate(from, to) {
+                if !valid_translation(from, to) {
+                    std.sys.Stdio.eprintln("bsed: unequal lengths in y command")
+                    return 1
+                }
+            }
+        }
+        let .Some(matcher) = compile_regex(script, opts.extended, utf8) else {
+            std.sys.Stdio.eprintln("bsed: invalid regular expression or back-reference")
+            return 1
+        }
+        defer free_regex()
+        let files: Vec<Destination> = []
+        let status: u8 = if prepare_files(script, utf8, mut files) { run(script, opts, mut matcher, mut files) } else { 2 }
+        if !close_destinations(files) { return 2 }
+        status
     }
 }

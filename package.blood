@@ -3,4 +3,8 @@ Package {
     version: "0.1.0"
     entry: "bsed.main"
     toolchain: "0.0.19"
+    ffi: Ffi {
+        symbols: ["bsed_rx_*", "lseek", "open", "mblen", "iswprint"]
+        common: Link { c_sources: ["regex.c"] }
+    }
 }

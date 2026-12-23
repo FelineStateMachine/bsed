@@ -8,3 +8,6 @@ test: build
     blood lint
     blood test
     sh tests/smoke.sh ./bsed
+    sh tests/posix.sh ./bsed
+    sh tests/files.sh ./bsed
+    sh tests/utf8.sh ./bsed

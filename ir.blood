@@ -1,0 +1,66 @@
+namespace bsed
+
+@derive(Copy)
+priv enum Address {
+    All
+    Number(u64)
+    Last
+    Regex(u64)
+}
+
+// Regular expressions are indexed from one; zero reuses the last RE executed.
+priv struct Expression {
+    source: str
+    insensitive: bool = false
+}
+
+priv struct Sub {
+    regex: u64
+    replacement: Vec<u8>
+    reuse_insensitive: bool = false
+    occurrence: u64 = 1
+    global: bool = false
+    print: bool = false
+    write: str = ""
+}
+
+priv enum Command {
+    Print
+    Delete
+    Quit
+    Hold
+    HoldAppend
+    Get
+    GetAppend
+    Exchange
+    Substitute(Sub)
+    FirstPrint
+    FirstDelete
+    Next
+    NextAppend
+    LineNumber
+    List
+    Translate(str, str)
+    Append(Vec<u8>)
+    Insert(Vec<u8>)
+    Change(Vec<u8>)
+    Read(str)
+    Write(str)
+    // Branch targets and group skips are zero-based absolute PCs.
+    Group(u64)
+    Branch(u64)
+    Test(u64)
+    Label
+}
+
+priv struct Step {
+    first: Address = .All
+    second: Address = .All
+    invert: bool = false
+    command: Command
+}
+
+priv struct Script {
+    steps: Vec<Step>
+    expressions: Vec<Expression>
+}

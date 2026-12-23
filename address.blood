@@ -1,0 +1,48 @@
+namespace bsed
+
+@derive(Copy)
+priv struct RegexError {}
+
+priv fn accepts(address: Address, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>) -> bool
+    needs { Rx, std.sys.Fs, std.sys.Stdio } fails { RegexError } {
+    match address {
+        .All => true,
+        .Number(n) => n == input.number,
+        .Last => is_last(mut input, files),
+        .Regex(index) => {
+            let result = matches(mut matcher, index, pattern.data)
+            if result < 0 { fail RegexError {} }
+            result == 1
+        },
+    }
+}
+
+// A range is local to a particular instruction. A second regular expression
+// must not be evaluated on the same pattern space that opened the range.
+priv fn select_step(step: Step, mut active: bool, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>) -> bool
+    needs { Rx, std.sys.Fs, std.sys.Stdio } fails { RegexError } {
+    if step.second is .All {
+        return accepts(step.first, pattern, mut matcher, mut input, files)? != step.invert
+    }
+    // A range ending at $ never has to close for later cycles. Only c
+    // needs to distinguish the last line to know when to emit its text.
+    if step.second is .Last && !(step.command is .Change(_)) {
+        if !active { active = accepts(step.first, pattern, mut matcher, mut input, files)? }
+        return active != step.invert
+    }
+    if active {
+        if step.second is .Number(end) {
+            active = input.number < end
+            return (input.number <= end) != step.invert
+        }
+        active = !accepts(step.second, pattern, mut matcher, mut input, files)?
+        return !step.invert
+    }
+    if !accepts(step.first, pattern, mut matcher, mut input, files)? { return step.invert }
+    active = match step.second {
+        .Number(end) => input.number < end,
+        .Last => !is_last(mut input, files),
+        _ => true,
+    }
+    !step.invert
+}

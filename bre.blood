@@ -1,0 +1,261 @@
+namespace bsed
+
+// Darwin TRE can lose matches involving an empty backreference. Compile
+// only the straight-line, byte-oriented subset; libc still validates the RE.
+priv struct Bre {
+    code: Vec<BreOp>
+    classes: Vec<[bool; 256]>
+    anchored: bool
+    end: bool
+}
+
+@derive(Copy)
+priv enum BreAtom {
+    Byte(u8)
+    Any
+    Class(u64)
+    Save(u64)
+    Ref(u64)
+}
+
+@derive(Copy)
+priv struct BreOp {
+    atom: BreAtom
+    low: u64 = 1
+    high: u64 = 1
+}
+
+priv fn bre_class(src: [u8], mut at: u64, mut bre: Bre) -> Option<BreAtom> {
+    let invert = at < src.len() && src[at] == '^'
+    if invert { at += 1 }
+    let first = at
+    let table: [bool; 256] = [invert; 256]
+    while at < src.len() {
+        let c = src[at]
+        if c == ']' && at != first {
+            at += 1
+            bre.classes.push(table)
+            return .Some(.Class(bre.classes.len() - 1))
+        }
+        // Leave locale classes, collating elements and escapes to libc.
+        if c == '[' || c == '\\' { return .None }
+        at += 1
+        let last = c
+        if at + 1 < src.len() && src[at] == '-' && src[at + 1] != ']' {
+            last = src[at + 1]
+            if last < c || last == '[' || last == '\\' { return .None }
+            at += 2
+        }
+        for b in c.to_u64()..last.to_u64() + 1 { table[b] = !invert }
+    }
+    .None
+}
+
+priv fn bre_bound(src: [u8], mut at: u64) -> Option<u64> {
+    let start = at
+    let n: u64 = 0
+    while at < src.len() && digit(src[at]) {
+        n = n * 10 + (src[at] - '0').to_u64()
+        if n > 255 { return .None }
+        at += 1
+    }
+    if at == start { .None } else { .Some(n) }
+}
+
+priv fn compile_bre(src: [u8]) -> Option<Bre> {
+    let candidate = false
+    for i in 0..src.len() {
+        if src[i] >= 128 { return .None }
+        if i > 0 && src[i - 1] == '\\' && src[i] >= '1' && src[i] <= '9' { candidate = true }
+    }
+    if !candidate { return .None }
+    let bre = Bre { code: [], classes: [], anchored: src[0] == '^', end: false }
+    let groups: Vec<u64> = []
+    let closed: [bool; 10] = [false; 10]
+    let count: u64 = 0
+    let referenced = false
+    let at: u64 = 0
+    if bre.anchored { at += 1 }
+    while at < src.len() {
+        let c = src[at]
+        at += 1
+        let atom = BreAtom.Byte(c)
+        if c == '$' && at == src.len() {
+            bre.end = true
+            break
+        } else if c == '^' || c == '$' || c == '*' {
+            return .None
+        } else if c == '.' {
+            atom = .Any
+        } else if c == '[' {
+            let .Some(class_atom) = bre_class(src, mut at, mut bre) else { return .None }
+            atom = class_atom
+        } else if c == '\\' {
+            if at == src.len() { return .None }
+            let e = src[at]
+            at += 1
+            if e == '(' {
+                count += 1
+                if count > 9 { return .None }
+                groups.push(count)
+                bre.code.push(BreOp { atom: .Save(2 * count) })
+                continue
+            } else if e == ')' {
+                let group = groups.pop() ?? 0
+                if group == 0 { return .None }
+                closed[group] = true
+                bre.code.push(BreOp { atom: .Save(2 * group + 1) })
+                continue
+            } else if e >= '1' && e <= '9' {
+                let group = (e - '0').to_u64()
+                if !closed[group] { return .None }
+                referenced = true
+                atom = .Ref(2 * group)
+            } else if e == '.' || e == '*' || e == '[' || e == '\\' || e == '^' || e == '$' {
+                atom = .Byte(e)
+            } else { return .None }
+        }
+        let op = BreOp { atom }
+        if at < src.len() && src[at] == '*' {
+            op.low = 0
+            op.high = std.u64.MAX
+            at += 1
+        } else if at + 1 < src.len() && src[at] == '\\' && src[at + 1] == '{' {
+            at += 2
+            let .Some(low) = bre_bound(src, mut at) else { return .None }
+            op.low = low
+            op.high = low
+            if at < src.len() && src[at] == ',' {
+                at += 1
+                op.high = std.u64.MAX
+                if at < src.len() && digit(src[at]) {
+                    let .Some(high) = bre_bound(src, mut at) else { return .None }
+                    op.high = high
+                }
+            }
+            if op.high < low || at + 1 >= src.len() || src[at] != '\\' || src[at + 1] != '}' { return .None }
+            at += 2
+        }
+        bre.code.push(op)
+    }
+    if !referenced || !groups.is_empty() { return .None }
+    .Some(move bre)
+}
+
+// Each repetition has a fixed stride on this path, even a backreference.
+// A retry only changes captures *after* its instruction: those slots will
+// always be saved again before they can be read. No capture snapshots needed.
+@derive(Copy)
+priv struct BreRetry {
+    pc: u64
+    pos: u64
+    floor: u64
+    stride: u64
+}
+
+priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
+    if bre.anchored && start != 0 { return 0 }
+    let caps: [u64; 20] = [0; 20]
+    let retries: Vec<BreRetry> = []
+    // Limit exponential searches, counting both instructions and bytes.
+    let budget = 10000000 + 16 * line.len()
+    let begin = start
+    while begin <= line.len() {
+        let found = false
+        let pc: u64 = 0
+        let pos = begin
+        loop {
+            while pc < bre.code.len() {
+                if budget == 0 { return -1 }
+                budget -= 1
+                let op = bre.code[pc]
+                pc += 1
+                if op.atom is .Save(slot) {
+                    caps[slot] = pos
+                    continue
+                }
+                let stride: u64 = 1
+                if op.atom is .Ref(slot) {
+                    stride = caps[slot + 1] - caps[slot]
+                    if stride == 0 { continue }
+                }
+                let max = std.num.min(op.high, (line.len() - pos) / stride)
+                let n: u64 = 0
+                while n < max {
+                    if budget < stride { return -1 }
+                    budget -= stride
+                    let hit = match op.atom {
+                        .Byte(b) => b == line[pos],
+                        .Class(k) => bre.classes[k][line[pos].to_u64()],
+                        .Ref(slot) => std.bytes.eq(line[caps[slot]..caps[slot + 1]], line[pos..pos + stride]),
+                        .Any => true,
+                        .Save(_) => false,
+                    }
+                    if !hit { break }
+                    n += 1
+                    pos += stride
+                }
+                if n < op.low { pc -= 1; break }
+                if n > op.low {
+                    retries.push(BreRetry { pc, pos, floor: pos - (n - op.low) * stride, stride })
+                }
+            }
+            // Greedy depth-first traversal wins ties. Keep searching for a
+            // longer end at this same start unless we reached the limit.
+            if pc == bre.code.len() && (!bre.end || pos == line.len()) && (!found || pos > pairs[1]) {
+                found = true
+                pairs[0] = begin
+                pairs[1] = pos
+                for i in 2..pairs.len() { pairs[i] = caps[i] }
+                if pos == line.len() { return 1 }
+            }
+            let retry = retries.pop() ?? break
+            pc = retry.pc
+            retry.pos -= retry.stride
+            pos = retry.pos
+            if pos > retry.floor { retries.push(retry) }
+        }
+        if found { return 1 }
+        if bre.anchored { break }
+        begin += 1
+    }
+    0
+}
+
+test "BRE empty backreferences and anchors at absolute offsets" {
+    let .Some(bre) = compile_bre(r#"^\(a*\)b*\1$"#) else { assert false; return }
+    let pairs: [u64; 4] = [9; 4]
+    assert exec_bre(bre, "bb", 0, mut pairs) == 1
+    assert pairs[0] == 0 && pairs[1] == 2 && pairs[2] == 0 && pairs[3] == 0
+    assert exec_bre(bre, "bb", 1, mut pairs) == 0
+    assert exec_bre(bre, "bba", 0, mut pairs) == 0
+    assert exec_bre(bre, "", 0, mut pairs) == 1
+}
+
+test "BRE prefer longest overall before greedy capture priority" {
+    let .Some(bre) = compile_bre(r#"a*\(a*\)b\1"#) else { assert false; return }
+    let pairs: [u64; 6] = [0; 6]
+    assert exec_bre(bre, "xaaabaaa!", 0, mut pairs[..4]) == 1
+    assert pairs[0] == 1 && pairs[1] == 8 && pairs[2] == 1 && pairs[3] == 4
+    let .Some(tie) = compile_bre(r#"\(a*\)\(a*\)\1"#) else { assert false; return }
+    assert exec_bre(tie, "aaaa", 0, mut pairs) == 1
+    assert pairs[0] == 0 && pairs[1] == 4 && pairs[2] == 0 && pairs[3] == 2
+    assert pairs[4] == 2 && pairs[5] == 2
+}
+
+test "BRE retries use whole reference strides including zero" {
+    let .Some(bre) = compile_bre(r#"\([a-z]\{2\}\)\1\{1,3\}ab$"#) else { assert false; return }
+    let pairs: [u64; 2] = [0; 2]
+    assert exec_bre(bre, "xababab", 1, mut pairs) == 1
+    assert pairs[0] == 1 && pairs[1] == 7
+    assert exec_bre(bre, "xabab", 0, mut pairs) == 0
+    let .Some(empty) = compile_bre(r#"\([^]x]*\)\1*x"#) else { assert false; return }
+    assert exec_bre(empty, "]x", 0, mut pairs) == 1
+    assert pairs[0] == 1 && pairs[1] == 2
+}
+
+test "BRE leave other patterns to libc" {
+    for src in [r#"\(abc\)"#, r#"\\1"#, r#"\(a\)*\1"#, r#"\(a\|b\)\1"#, r#"\([[:alpha:]]\)\1"#] {
+        assert compile_bre(src) is .None
+    }
+}
