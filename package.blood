@@ -2,6 +2,7 @@ Package {
     name: "bsed"
     version: "0.1.0"
     entry: "bsed.main"
+    src: "src"
     toolchain: "0.0.19"
     deps: [Dep { name: "regex", source: .Blood, caps: [] }]
     ffi: Ffi { symbols: ["readlink", "fchown"] }

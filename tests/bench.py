@@ -1,4 +1,4 @@
-"""Interleaved release CLI comparison. No downloads; see PERFORMANCE.md."""
+"""Interleaved release CLI comparison. No downloads; see docs/performance.md."""
 import argparse
 import hashlib
 import json
@@ -16,7 +16,6 @@ import time
 from upstream import gnu
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = '34ff70a1beab71973500be02dac54833b10f4bab'  # last C-backed editor
 MIB = 1 << 20
 UTF8 = 'en_US.UTF-8'
 # name, arguments, fixture, locale, GNU-only. No editor-specific script rewrites.
@@ -167,9 +166,9 @@ def main():
     ap.add_argument('--rounds', type=int, default=6)
     ap.add_argument('--only', nargs='+', choices=[case[0] for case in CASES])
     ap.add_argument('--gnu', type=Path, help='existing GNU sed 4.10 binary instead of cached source build')
-    ap.add_argument('--baseline', type=Path, help='existing release executable instead of building 34ff70a')
+    ap.add_argument('--baseline', type=Path, help='also compare a supplied bsed executable')
     ap.add_argument('--variants', action='store_true', help='also evaluate compiler configurations')
-    ap.add_argument('--local', action='store_true', help='compare only baseline and candidate')
+    ap.add_argument('--local', action='store_true', help='skip GNU and macOS sed')
     args = ap.parse_args()
     if args.rounds < 2 or args.rows < 4 or args.rows % 4:
         ap.error('need at least two rounds and a positive multiple of four rows')
@@ -180,16 +179,9 @@ def main():
     print(out, flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        editors = {'bsed': build(ROOT, work / 'candidate')}
         if args.baseline:
-            baseline = args.baseline.resolve()
-        else:
-            base = work / 'base'
-            base.mkdir()
-            archive = work / 'base.tar'
-            sp.run(['git', 'archive', '-o', archive, BASE], cwd=ROOT, check=True)
-            sp.run(['tar', '-xf', archive, '-C', base], check=True)
-            baseline = build(base, work / 'baseline')
-        editors = {'base': baseline, 'bsed': build(ROOT, work / 'candidate')}
+            editors['base'] = args.baseline.resolve()
         if not args.local:
             if args.gnu:
                 g = args.gnu.resolve()
@@ -208,11 +200,14 @@ def main():
         data = work / 'data'
         fixtures(data, args.rows)
         report = dict(platform=platform.platform(), blood=sp.check_output(['blood', '--version'], text=True).strip(),
-                      revision=sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
-                      baseline=None if args.baseline else BASE, rows=args.rows, rounds=args.rounds,
-                      dirty=bool(sp.check_output(['git', 'status', '--porcelain'], cwd=ROOT)),
+                      rows=args.rows, rounds=args.rounds,
                       binaries={k: digest(v) for k, v in editors.items()},
                       binary_bytes={k: v.stat().st_size for k, v in editors.items()}, results={})
+        # Keep local measurement provenance when available. Source archives
+        # and shallow checkouts need no Git history to run the comparison.
+        if (ROOT / '.git').exists():
+            report['revision'] = sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+            report['dirty'] = bool(sp.check_output(['git', 'status', '--porcelain'], cwd=ROOT))
         cases = [c for c in CASES if not args.only or c[0] in args.only]
         try:
             compare(editors, cases, data, args.rounds, report)

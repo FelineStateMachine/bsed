@@ -33,9 +33,16 @@ check --sandbox --mode=gnu -i --sand
 check '' -n --mode
 check '' -- --chec
 check '' p --chec
-check options.blood -f opt
-check options.blood --mode=gnu --file opt
-check options.blood --mode=bsd -e p opt
+(
+    dir=$(mktemp -d)
+    dir=$(cd "$dir" && pwd)
+    trap 'rm -f "$dir/options.sed"; rmdir "$dir"' EXIT
+    : > "$dir/options.sed"
+    cd "$dir"
+    check options.sed -f opt
+    check options.sed --mode=gnu --file opt
+    check options.sed --mode=bsd -e p opt
+)
 BSED_MODE=gnu check --sandbox --sand
 BSED_MODE=gnu check '' --mode=posix --sand
 BSED_MODE=bsd check -a -a

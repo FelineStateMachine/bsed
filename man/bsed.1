@@ -787,8 +787,8 @@ minus 1 when greater than 1; otherwise 70.
 .It Ev COLUMNS
 BSD mode: sets the default wrap width for
 .Cm l ,
-defaulting to 60 when unset or empty; a nonnumeric nonempty value yields 0 (no
-wrapping).
+defaulting to 60 when unset or empty.
+A width of 0 folds before every character, as does a nonnumeric nonempty value.
 .It Ev NO_COLOR
 A nonempty value disables caret color highlighting in diagnostics.
 .It Ev TERM
@@ -874,15 +874,20 @@ Print the last line followed by the first using the hold space:
 .Pp
 .Dl "bsed -n \(aq1h;$ { G;p; }\(aq input.txt"
 .Pp
-Edit a file in place in GNU mode without a backup, or keeping
-.Pa file.bak :
+Edit a file in place in GNU mode keeping a
+.Pa file.bak
+backup (overwriting any existing backup), or run the second command instead to
+edit without a backup:
 .Pp
-.Dl "bsed --mode=gnu -i \(aqs/old/new/g\(aq file"
 .Dl "bsed --mode=gnu -i.bak \(aqs/old/new/g\(aq file"
+.Dl "bsed --mode=gnu -i \(aqs/old/new/g\(aq file"
 .Pp
-Edit a file in place in BSD mode without a backup (note the explicit empty
-suffix):
+Edit a file in place in BSD mode keeping a
+.Pa file.bak
+backup (overwriting any existing backup), or run the second command instead to
+edit without a backup using an explicit empty suffix:
 .Pp
+.Dl "bsed --mode=bsd -i .bak \(aqs/old/new/g\(aq file"
 .Dl "bsed --mode=bsd -i \(aq\(aq \(aqs/old/new/g\(aq file"
 .Pp
 Validate a script silently before running it, or print its normalized form:

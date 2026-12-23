@@ -1,27 +1,27 @@
-# Build a development binary in the repository root.
+# Build an optimized binary in the repository root.
 build:
-    blood build -o bsed
+    blood build --release -o bsed
 
 # Run compiler checks, unit tests and black-box CLI tests.
 test: build
     blood check
     blood lint bsed
     blood test
-    sh tests/smoke.sh ./bsed
-    sh tests/posix.sh ./bsed
-    sh tests/files.sh ./bsed
-    sh tests/utf8.sh ./bsed
-    sh tests/debug.sh ./bsed
-    python3 tests/modes.py ./bsed
-    python3 tests/help.py ./bsed
-    python3 tests/errors.py ./bsed
-    python3 tests/inspection.py ./bsed
-    python3 tests/follow.py ./bsed
-    python3 tests/gnu.py ./bsed
-    python3 tests/regex_cases.py ./bsed
-    python3 tests/writebuf.py ./bsed
-    python3 tests/bsd.py ./bsed
-    sh tests/completions.sh
+    sh tests/cli/smoke.sh ./bsed
+    sh tests/cli/posix.sh ./bsed
+    sh tests/cli/files.sh ./bsed
+    sh tests/cli/utf8.sh ./bsed
+    sh tests/cli/debug.sh ./bsed
+    python3 -B tests/cli/modes.py ./bsed
+    python3 -B tests/cli/help.py ./bsed
+    python3 -B tests/cli/errors.py ./bsed
+    python3 -B tests/cli/inspection.py ./bsed
+    python3 -B tests/cli/follow.py ./bsed
+    python3 -B tests/cli/gnu.py ./bsed
+    python3 -B tests/cli/regex_cases.py ./bsed
+    python3 -B tests/cli/writebuf.py ./bsed
+    python3 -B tests/cli/bsd.py ./bsed
+    sh tests/cli/completions.sh
 
 # Opt-in vendor compatibility matrix (downloads pinned upstream sources).
 [positional-arguments]
@@ -40,7 +40,7 @@ shim mode: build
     chmod 755 "$dir/sed"
     echo "$PWD/$dir/sed"
 
-# Interleaved release CLI comparison. See PERFORMANCE.md for setup.
+# Interleaved release CLI comparison. See docs/performance.md for setup.
 [positional-arguments]
 bench *args:
     python3 -B tests/bench.py "$@"

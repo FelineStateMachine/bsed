@@ -92,7 +92,7 @@ for mode in ('posix', 'gnu', 'bsd'):
 # GNU wording and compatibility details stay intact.
 gnu_help = run(['--mode=gnu', '--help']).stdout
 for piece in (b'not GNU sed', b'--follow-symlinks', b'--sandbox', b'--posix', b's///e',
-              b'--debug', b'--line-length=N', b'--in-place', b'Use trusted scripts.'):
+              b'--debug', b'--line-length=N', b'--in-place', b'Use trusted scripts and input.'):
     assert piece in gnu_help, piece
 assert b'gnu.org' not in gnu_help
 assert b'--follow-symlinks' not in run(['--mode=posix', '--help']).stdout

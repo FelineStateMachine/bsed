@@ -1,0 +1,98 @@
+# Installation and setup
+
+Requires [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+(pinned in `package.blood`) and Clang 16+. Tests also need `just` and
+Python 3.10+. Run these commands from the repository root. Tested on macOS
+`arm64`.
+
+## Build and test
+
+Fetch the locked `regex` dependency (`--offline` verifies an existing cache) and
+build an optimized binary (`just build`, `just test`, and `just shim` all pass
+`--release`):
+
+```sh
+blood pkg fetch
+blood build --release -o bsed
+```
+
+Run the offline compiler, unit, CLI, and completion test suite with `just test`.
+
+## Prefix install and removal
+
+Install under a prefix you control without replacing system `sed` or editing
+shell startup files (add `"$prefix/bin"` to `PATH` yourself to run `bsed` by
+name):
+
+```sh
+prefix="$HOME/.local"
+mkdir -p "${prefix:?}/bin" "$prefix/share/man/man1"
+install -m 755 bsed "$prefix/bin/bsed"
+install -m 644 man/bsed.1 "$prefix/share/man/man1/bsed.1"
+```
+
+Remove both installed files:
+
+```sh
+prefix="$HOME/.local"
+rm -- "${prefix:?}/bin/bsed" "${prefix:?}/share/man/man1/bsed.1"
+```
+
+## Shell completions
+
+Completions in `completions/` target the `bsed` command once it is on `PATH`.
+Load one for the current shell without editing rc files (copy it to your shell's
+completion directory to keep it):
+
+- **Bash 3.2+** (no `bash-completion` needed): `source completions/bsed.bash`
+- **Zsh** (`completions/_bsed`): `fpath=("$PWD/completions" $fpath); autoload -Uz compinit && compinit`
+- **Fish**: `source completions/bsed.fish`
+
+## Local `sed` shim
+
+Test existing scripts against `bsed` as `sed` without changing your system
+`PATH` (`just shim bsd` and `just shim posix` work the same way; remove the
+generated file under `.compat/bin/` when done):
+
+```sh
+just shim gnu
+printf 'alpha\nbeta\n' | PATH="$PWD/.compat/bin/gnu:$PATH" sed -n '0,/alpha/p'
+```
+
+## Safety and in-place edits
+
+- **Dialects and config.** Leading `--mode=posix` (default), `--mode=gnu`, or
+  `--mode=bsd` overrides `BSED_MODE`. `bsed` never auto-detects a dialect and
+  reads no rc, startup, or project config files.
+- **GNU `e` / `s///e` and `--sandbox`.** Only GNU mode runs `/bin/sh -c` via `e`
+  or `s///e` (with your privileges, potentially on input text—trust both script
+  and input). `--mode=gnu --sandbox` rejects scripts using `e`, `r`, `R`, `w`,
+  `W`, `s///e`, or `s///w` before running (even in unreachable branches), but is
+  not OS isolation: it does not restrict `-f`, input operands, `-i`, CPU, or
+  memory.
+- **In-place `-i`.** Edits regular files only and refuses final symlinks by
+  default; GNU `--follow-symlinks` resolves final symlinks (editing the target,
+  keeping the link intact, and naming any backup after the target). Backups are
+  hard links that overwrite existing files at the backup path. Multi-file edits
+  are not atomic as a group, and `-n` with `-i` and no print can empty files.
+
+Try in-place edits on copies first, make sure no `.bak` file already exists, and
+validate with `--check` before editing. Choose one dialect:
+
+GNU: attach the suffix directly (bare `-i` skips the backup).
+
+```sh
+./bsed --mode=gnu --check 's/old/new/'
+./bsed --mode=gnu -i.bak 's/old/new/' copy.conf
+```
+
+macOS BSD: pass the suffix separately (`-i ''` skips the backup).
+
+```sh
+./bsed --mode=bsd --check 's/old/new/'
+./bsed --mode=bsd -i .bak 's/old/new/' copy.conf
+```
+
+See [man/bsed.1](../man/bsed.1) (`man ./man/bsed.1`),
+[compatibility.md](compatibility.md), and [performance.md](performance.md) for
+the full reference, dialect differences, and benchmarks.
