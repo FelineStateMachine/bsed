@@ -24,18 +24,26 @@ priv struct Output {
     utf8: bool
     dialect: Dialect
     delimiter: u8
-    // Borrowed from the in-place transaction. -1 denotes standard output.
-    sink: i32 = -1
+    // Standard output, or a descriptor borrowed from the active in-place
+    // transaction until finish_inplace closes it.
+    sink: Sink = .Standard
+}
+
+@derive(Copy)
+priv enum Sink {
+    Standard
+    InPlace(i32)
 }
 
 priv fn flush_output(mut out: Output) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if !out.data.is_empty() {
-        if out.sink < 0 {
-            std.sys.Stdio.write_out(out.data)?
-        } else {
-            let fd = std.os.from_raw(out.sink)
-            defer { let _ = std.os.into_raw(move fd) }
-            std.sys.Fs.write_all(fd, out.data)?
+        match out.sink {
+            .Standard => std.sys.Stdio.write_out(out.data)?,
+            .InPlace(raw) => {
+                let fd = std.os.from_raw(raw)
+                defer { let _ = std.os.into_raw(move fd) }
+                std.sys.Fs.write_all(fd, out.data)?
+            },
         }
         out.data.clear()
     }

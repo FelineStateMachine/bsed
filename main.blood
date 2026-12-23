@@ -20,8 +20,11 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
             input.resolved = target.clone()
             target
         } else { operands[0].clone() }
-        out.sink = start_inplace(path, opts.suffix, input.utf8, opts.gnu_cli)
-        if out.sink < 0 { return if out.sink == -2 { 2 } else { 4 } }
+        match start_inplace(path, opts.suffix, input.utf8, opts.gnu_cli) {
+            .Opened(raw) => out.sink = .InPlace(raw),
+            .Unreadable => return 2,
+            .Refused => return 4,
+        }
         input.source = .File(InPlace.take_input())
         input.next = 1
     }
@@ -56,7 +59,9 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
     close_readers(mut out)
     quit = input.quit
     if opts.inplace {
-        if !finish_inplace(status == 0 && !input.failed) { return 2 }
+        let finished = finish_inplace(status == 0 && !input.failed)
+        out.sink = .Standard
+        if !finished { return 2 }
         out.pending_lf = false
     }
     if input.resolve_failed { return 4 }

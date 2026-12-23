@@ -64,6 +64,12 @@ with tempfile.TemporaryDirectory(prefix='bsed tests ') as directory:
     run('gnu', ['0r side'], b'a\n', b'1\n2\na\n')
     run('gnu', ['-i', '1q7', 'side'], status=7)
     assert Path('side').read_bytes() == b'1\n'
+    for name in ('first', 'second'):
+        Path(name).write_bytes(b'one\n')
+    run('gnu', ['-i', '1s/^/X/', 'first', 'second'])
+    assert Path('first').read_bytes() == b'Xone\n'
+    assert Path('second').read_bytes() == b'Xone\n'
+    assert not list(Path('.').glob('.bsed-*'))
     for mode, flags in [('gnu', ['-i']), ('bsd', ['-i', ''])]:
         src = Path('source file')
         backup = Path('source file.bak')

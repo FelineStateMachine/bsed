@@ -15,7 +15,7 @@ priv fn resolve_path(path: str, utf8: bool) -> Option<str> needs { std.sys.Stdio
     let out = std.bytes.Bytes.zeroed(4096)
     let n = try { InPlace.resolve(raw.view_of(), mut out.slice_mut(0, 4096))? } catch {
         err => {
-            if err.message() == "Too many levels of symbolic links" {
+            if err.code == std.os.ELOOP {
                 std.sys.Stdio.eprintln("sed: couldn't follow symlink ${raw.display_safe()}: ${err.message()}")
             } else {
                 std.sys.Stdio.eprintln("sed: couldn't readlink ${raw.display_safe()}: ${err.message()}")
@@ -53,33 +53,71 @@ priv fn backup_name(path: [u8], suffix: [u8], gnu: bool) -> Option<std.bytes.Byt
     .Some(result)
 }
 
+@derive(Copy)
+priv enum StartOutcome {
+    Opened(i32)
+    Unreadable
+    Refused
+}
+
+@derive(Copy)
+priv enum InplaceStage {
+    Unreadable
+    NotRegular
+    Backup
+    Temp
+}
+
+// C reports the failing step of start() as a stage code.
+priv fn failure_stage(code: i32) -> InplaceStage {
+    match code {
+        3 => .NotRegular,
+        5 => .Backup,
+        6 => .Temp,
+        _ => .Unreadable,
+    }
+}
+
 // On success take_input transfers the validated read fd to Input. The
 // returned output fd is borrowed until finish_inplace (including on error).
-priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> i32
+priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> StartOutcome
     needs { std.sys.Stdio, std.os.Libc, InPlace } {
     let name = os_path(path, utf8)
     let extension = os_path(suffix, utf8)
     let .Some(backup) = backup_name(name.view_of(), extension.view_of(), gnu) else {
         std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: backup name too long")
-        return -1
+        return .Refused
     }
-    try { InPlace.start(name.view_of(), backup.view_of())? } catch {
+    try {
+        let raw = InPlace.start(name.view_of(), backup.view_of())?
+        .Opened(raw)
+    } catch {
         err => {
-            let stage = InPlace.stage()
+            let stage = failure_stage(InPlace.stage())
             let backup_path = std.path.OsPath.from_bytes(backup.view_of())
             if !gnu {
                 std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: cannot edit in place: ${err.message()}")
-            } else if stage == 3 {
-                std.sys.Stdio.eprintln("sed: couldn't edit ${name.display_safe()}: not a regular file")
-            } else if stage == 5 {
-                std.sys.Stdio.eprintln("sed: cannot rename ${name.display_safe()} to ${backup_path.display_safe()}: ${err.message()}")
-            } else if stage == 6 {
-                std.sys.Stdio.eprintln("sed: couldn't open temporary file: ${err.message()}")
+                .Refused
             } else {
-                std.sys.Stdio.eprintln("sed: can't read ${name.display_safe()}: ${err.message()}")
-                return -2
+                match stage {
+                    .NotRegular => {
+                        std.sys.Stdio.eprintln("sed: couldn't edit ${name.display_safe()}: not a regular file")
+                        .Refused
+                    },
+                    .Backup => {
+                        std.sys.Stdio.eprintln("sed: cannot rename ${name.display_safe()} to ${backup_path.display_safe()}: ${err.message()}")
+                        .Refused
+                    },
+                    .Temp => {
+                        std.sys.Stdio.eprintln("sed: couldn't open temporary file: ${err.message()}")
+                        .Refused
+                    },
+                    .Unreadable => {
+                        std.sys.Stdio.eprintln("sed: can't read ${name.display_safe()}: ${err.message()}")
+                        .Unreadable
+                    },
+                }
             }
-            -1
         },
     }
 }
@@ -94,6 +132,14 @@ priv fn finish_inplace(commit: bool) -> bool needs { std.sys.Stdio, std.os.Libc,
             false
         },
     }
+}
+
+test "in-place stage codes map to typed diagnostics" {
+    assert failure_stage(3) is .NotRegular
+    assert failure_stage(5) is .Backup
+    assert failure_stage(6) is .Temp
+    assert failure_stage(1) is .Unreadable
+    assert failure_stage(0) is .Unreadable
 }
 
 test "in-place backup templates interpolate operand bytes only in GNU mode" {
