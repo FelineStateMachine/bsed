@@ -3,8 +3,8 @@
 On macOS arm64 (Blood 0.0.19), `bsed` passes **62 of 64** runnable GNU sed 4.10
 Automake scripts (failing only GNU branding and contact-email checks), **513 of
 515** GNU-passing uutils cases (differing only on intentional symlink safety),
-**2,000 of 2,000** command comparisons each against GNU and macOS, and **1,175
-of 1,200** GNU ERE substitutions (24 mismatches and 1 GNU reference timeout).
+**2,000 of 2,000** command comparisons each against GNU and macOS, and **1,176
+of 1,200** GNU ERE substitutions (23 mismatches and 1 GNU reference timeout).
 Complex stress programs—GNU's binary and `dc` calculators, Hanoi, Mandelbrot,
 math, HTTP redaction, Sierpiński, and the Bach prelude output digest—all pass.
 
@@ -37,7 +37,7 @@ reflects wider adapter coverage as well as editor changes.
 | uutils adaptation, `bsed` | 394 | 513 | 99 | 18 | 0 |
 | GNU command differential | 2,000 | 2,000 | 0 | 0 | 0 |
 | macOS command differential | 2,000 | 2,000 | 0 | 0 | 0 |
-| GNU ERE differential | 1,175 | 1,175 | 24 | 0 | 1 (reference) |
+| GNU ERE differential | 1,175 | 1,176 | 23 | 0 | 1 (reference) |
 
 ### Interpreting failures and dialect differences
 
@@ -99,6 +99,7 @@ Rust, ATF, package installation, or persistent `PATH` changes are required.
 Run commands from the repository root:
 
 ```sh
+blood pkg fetch
 just compat
 just compat --only small openbsd atf
 just compat --only uutils --uutils-control

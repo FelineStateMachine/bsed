@@ -311,7 +311,7 @@ or
 .Ox
 bare
 .Fl i .
-It uses Darwin's non-enhanced regular expression syntax on macOS, BSD script
+It uses BSD regular expression syntax, BSD script
 separators,
 .Cm \&,+ Ns Ar N
 ranges, line
@@ -436,18 +436,23 @@ Inside a regular expression,
 .Ql \en
 matches an embedded newline in the pattern space.
 .Pp
-Matching uses the host libc via
+Regular expressions are compiled and matched in Blood rather than via host
+libc
 .Fn regcomp
-and
-.Fn regexec
-.Po
-requiring
-.Dv REG_STARTEND
-.Pc .
-On macOS, a bounded byte-oriented matcher supplements a subset of
-backreferences and large GNU repeat intervals on ASCII input.
-Complex patterns can still vary with the host libc, and multibyte regular
-expressions are supported only in UTF-8 locales.
+or
+.Fn regexec ,
+with explicit BRE and ERE dialect handling for the selected mode.
+Regular patterns without backreferences or reluctant quantifiers use
+leftmost-longest whole matches,
+while patterns with backreferences use bounded matching.
+Some ambiguous subgroup priorities and complex backreferences can still differ
+from other implementations, especially with alternation and repetition.
+.Pp
+Host libc collation is not used: single-character equivalence classes
+.Pq Ql [=c=]
+and collating elements
+.Pq Ql [.c.]
+match that character directly.
 .Sh COMMANDS
 .Bl -tag -width Ds
 .It Cm p , Cm P
@@ -739,13 +744,23 @@ end-of-line behavior matters byte for byte, or GNU
 .Fl z
 for NUL-delimited records.
 .Pp
-Character classification and encoding follow the active locale.
-UTF-8 locales support multibyte characters in scripts, delimiters (POSIX mode),
+Character mode is selected from the first nonempty variable among
+.Ev LC_ALL ,
+.Ev LC_CTYPE ,
+and
+.Ev LANG .
+The
+.Cm C
+locale selects byte mode, and a value with a UTF-8 suffix selects Unicode mode
+using Blood's built-in tables rather than system locale data.
+Unicode mode supports UTF-8 multibyte characters in scripts, delimiters
+(POSIX mode),
 .Cm y
 translations,
 .Cm l
 listings, and regular expressions.
-Other multibyte encodings are not supported.
+Other multibyte encodings are not supported, and host libc collation is not
+used.
 Set
 .Ev LC_ALL Ns = Ns Cm C
 to process arbitrary bytes reliably.
@@ -782,10 +797,12 @@ Caret highlighting is enabled only when standard error is a terminal and
 is nonempty and not
 .Ql dumb .
 .It Ev LC_ALL , Ev LC_CTYPE , Ev LANG
-Select the character locale.
-Use
-.Ev LC_ALL Ns = Ns Cm C
-for arbitrary raw bytes, or a UTF-8 locale for multibyte text.
+Checked in that order to select byte mode or Unicode mode.
+The
+.Cm C
+locale selects byte mode for arbitrary raw bytes; a value with a UTF-8 suffix
+selects Unicode mode using Blood's built-in tables (not system locale data).
+Other multibyte encodings are not supported.
 .El
 .Pp
 .Nm
@@ -908,9 +925,8 @@ GNU
 omits GNU sed's regular expression register dumps and is not identical to GNU's
 trace output.
 .Pp
-On macOS, the bounded byte matcher covers only a subset of backreferences and
-GNU repeat intervals above libc's repeat limit on ASCII data; it does not cover
-all group, alternation, case-folding, or multibyte combinations.
+Some ambiguous subgroup priorities and complex backreferences can still differ
+from vendor engines, especially with alternation and repetition.
 BSD mode targets macOS
 .Xr sed 1 ,
 not

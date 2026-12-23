@@ -222,7 +222,7 @@ for name, args, data, expected in GNU_M:
     run(f'gnu-m/{name}', args, data, expected, mode='gnu')
 
 # Intervals above Darwin's RE_DUP_MAX use the bounded native path and must
-# preserve capture numbering for a following libc-backed expression.
+# preserve capture numbering for the following expression.
 a300 = b'a' * 300
 run('gnu/large-bound', ['-E', r's/(a{300})\W+/[\1]/;s/b/B/'],
     a300 + b'!!b\n', b'[' + a300 + b']B\n', mode='gnu')

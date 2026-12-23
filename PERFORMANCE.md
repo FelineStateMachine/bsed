@@ -1,10 +1,17 @@
 # bsed performance
 
-On Apple M5 Pro (macOS 27.2.1, Blood 0.0.19 `#54f5e63e`, release build at
-`c1817c8`), `bsed` leads GNU sed 4.10 on 15 of 18 measured workloads, ties it
-on anchored range printing, and trails on process startup and general ERE
-captures (`24.4` vs. `30.9` MiB/s). It leads macOS `/usr/bin/sed` on all 13
-common throughput cases, though macOS `sed` starts faster and uses less RSS.
+> **Historical report (`c1817c8`).** The timings, allocation tables, and
+> compatibility figures below are a historical snapshot recorded at release
+> commit `c1817c8` (when `bsed` still called host libc regular expressions).
+> They are preserved as provenance, **not** a current speed or compatibility
+> claim for the pure-Blood editor. Run `just perf-check` to measure the current
+> release, or `just bench` to time it locally.
+
+At release commit `c1817c8` on Apple M5 Pro (macOS 27.2.1, Blood 0.0.19
+`#54f5e63e`), `bsed` led GNU sed 4.10 on 15 of 18 measured workloads, tied it
+on anchored range printing, and trailed on process startup and general ERE
+captures (`24.4` vs. `30.9` MiB/s). It led macOS `/usr/bin/sed` on all 13
+common throughput cases, though macOS `sed` started faster and used less RSS.
 On the streams tested, **doubling the input caused no additional
 Blood heap allocations, allocated bytes, or runtime buffer copies**.
 
@@ -79,10 +86,10 @@ macOS. The release binary grew from 604,837 to 637,956 bytes, so `bsed` is not
 the smallest editor. If minimal launch latency and memory footprint matter most
 and its dialect fits, macOS `/usr/bin/sed` is the lighter choice.
 
-**Where `bsed` trails or ties.** General ERE capture and substitution (`ere`)
-remains the main throughput gap at 24.4 vs. GNU's 30.9 MiB/s (~1% below
-`0faf318` at 24.6, above macOS's 21.8), while `range` is effectively tied with
-GNU (338.7 vs. 338.1 MiB/s).
+**Where `bsed` trailed or tied at `c1817c8`.** General ERE capture and
+substitution (`ere`) was the main throughput gap at 24.4 vs. GNU's 30.9 MiB/s
+(~1% below `0faf318` at 24.6, above macOS's 21.8), while `range` was effectively
+tied with GNU (338.7 vs. 338.1 MiB/s).
 
 **Batched regular-file writes.** The 66.52× speedup on `write` depends on many
 consecutive short writes to a single regular file. It does not apply to pipes,
@@ -112,12 +119,15 @@ output buffer reaches its final capacity.
 | GNU `R` | 196,729 → 393,413 | 45 | 37,113,424 | 397,712 |
 | GNU `W` | 65,605 → 131,179 | 41 | 9,514,120 | 331,032 |
 
-These whole-process figures include startup, parsing, and initial buffer
-growth; absolute counts can vary slightly with temporary path length. Both
-versions reported **one** Blood buffer copy on every case at both sizes—that
-counter tracks Blood runtime buffer ownership, not `memcpy` calls, bytes moved,
-or kernel copies. These counters exclude allocations inside libc regex and
-external child processes.
+These whole-process figures from `c1817c8` include startup, parsing, and
+initial buffer growth; absolute counts can vary slightly with temporary path
+length. Both versions reported **one** Blood buffer copy on every case at both
+sizes—that counter tracks Blood runtime buffer ownership, not `memcpy` calls,
+bytes moved, or kernel copies. The exclusion of libc regex allocations in that
+snapshot is historical: `c1817c8` used host libc regex, whereas the current
+editor is written entirely in Blood and does not call libc regex (external
+child processes remain outside Blood's runtime counters). Run `just perf-check`
+to measure the current release.
 
 In a separate three-run RSS check, scaling a 32-byte row 32× (from 65,536 to
 2,097,152 rows) kept `bsed` at **2.66 MiB** for copying and **2.67 MiB** for
@@ -141,10 +151,10 @@ medians were roughly 4 ns per transfer pair, 6 ns per address parse, 93 ns per
 substitution parse, 58 ns per field scan, and 3 ns per three-line scan. Treat
 these fixed fixtures as local diagnostics, not predictions of CLI latency.
 
-## Why does bsed perform this way?
+## Why did `c1817c8` perform this way?
 
-Most gains come from avoiding repeated per-record work rather than removing
-checks.
+Most of the gains measured at `c1817c8` came from avoiding repeated per-record
+work rather than removing checks.
 
 **Pre-compiled translations and in-place ASCII edits.** `Script` stores `y`
 translation maps outside the instruction array as a byte table or sorted scalar
@@ -192,9 +202,9 @@ scan from 0.70 to 2.51 ns, so the standard implementation was kept.
 
 ## Do compiler flags or PGO help?
 
-`just bench --local --variants --rows 100000 --rounds 6` compared the default
-release build against five alternatives across all 18 workloads. Every variant
-passed identical per-workload output checks.
+At `c1817c8`, `just bench --local --variants --rows 100000 --rounds 6` compared
+the default release build against five alternatives across all 18 workloads.
+Every variant passed identical per-workload output checks.
 
 | Build variant | Geometric mean speedup vs. default |
 | --- | ---: |
@@ -219,12 +229,20 @@ re-run correctness checks; ordinary builds require no training data. Hardware
 performance counters were unavailable on this host, so no cycle or cache-miss
 claims are made.
 
-## How do I reproduce these results?
+## How do I measure the current release or reproduce comparisons?
 
-You need the pinned Blood 0.0.19 toolchain, `just`, Python 3.10+, a C compiler,
-an `en_US.UTF-8` locale, and a local git checkout with baseline commit
-`0faf318` available. Running `--variants` also requires LLVM's `llvm-profdata`
-(via `xcrun` on macOS).
+Building the current `bsed` requires only the pinned Blood 0.0.19 toolchain,
+with no separate C compilation steps or other dependency installations. Before
+the first build, run `blood pkg fetch` to fetch and verify the locked
+first-party Blood regex source (`blood pkg fetch --offline` verifies an
+existing cache).
+
+Running the benchmark and check scripts also requires `just`, Python 3.10+, and
+an `en_US.UTF-8` locale. Historical `git archive` comparisons (such as
+`0faf318` or `c1817c8`) and GNU control builds still need their own toolchains,
+including a C compiler, along with a local git checkout containing the baseline
+commit. Running `--variants` also requires LLVM's `llvm-profdata` (via `xcrun`
+on macOS).
 
 `just bench` itself makes **no network downloads**. By default it uses the
 checksum-verified GNU sed 4.10 archive in `.compat/cache/gnu/` (and
@@ -233,6 +251,7 @@ network-capable `just compat --only gnu`, pass `--gnu /absolute/path/to/sed-4.10
 or pass `--local` to compare only `0faf318` and the working tree.
 
 ```sh
+blood pkg fetch                                  # or: blood pkg fetch --offline
 just test && just perf-check
 blood bench --samples 7 --min-ms 45 --warmup-ms 70
 just bench --local --only sub miss translate     # no reference build
@@ -258,7 +277,7 @@ git archive 0faf318 | tar -x -C "$base"
 python3 -B tests/perf_check.py --observe "$base"
 ```
 
-## Were semantics preserved?
+## Were semantics preserved at `c1817c8`?
 
 At `c1817c8`, `just test` passed 648 cases (85 native, 563 CLI), also
 under ASan and UBSan.
@@ -266,11 +285,12 @@ under ASan and UBSan.
 The opt-in `just compat --uutils-control` matrix on that build
 matched every case status and paired control from `0faf318` when compared by
 suite and test name—meaning no regressions against `0faf318`, **not** that
-every upstream case passes.
+every upstream case passed.
 
-The two GNU suite failures require GNU branding and help text, and the two
-additional uutils failures compared to GNU 4.10 reflect intentional symlink
-safety on `-i`. Complex repeated nullable and anchored ERE alternatives remain
-a portability gap (24 mismatches); the single timeout was the GNU reference on
-case `seed490/424`. See [the compatibility report](tests/upstream/README.md)
-for vendor differences, execution warnings, and reproduction details.
+In that `c1817c8` run, the two GNU suite failures required GNU branding and
+help text, and the two additional uutils failures compared to GNU 4.10
+reflected intentional symlink safety on `-i`. Complex repeated nullable and
+anchored ERE alternatives were a portability gap (24 mismatches); the single
+timeout was the GNU reference on case `seed490/424`. See
+[the compatibility report](tests/upstream/README.md) for vendor differences,
+execution warnings, and reproduction details.

@@ -1,17 +1,18 @@
 # bsed
 
-`bsed` is a native streaming `sed` written in [Blood](https://blood-lang.org).
-It runs scripts itself—never calling another `sed`—and streams input
-incrementally without waiting for EOF unless an address or command requires it.
-By default it targets POSIX.1-2024; opt-in modes target common GNU and macOS
-BSD scripts without claiming byte-for-byte vendor parity.
+`bsed` is a streaming `sed` editor written entirely in
+[Blood](https://blood-lang.org). It executes scripts directly and never
+delegates to another `sed`. By default it targets POSIX.1-2024, with opt-in
+modes for common GNU and macOS BSD scripts.
 
 ## First edit: check, preview, and back up
 
-Build `bsed` with Blood 0.0.19 (pinned in `package.blood`) and a C compiler,
-then run a substitution on a small config file:
+Building `bsed` requires only Blood 0.0.19, pinned in `package.blood`. Before
+the first build, run `blood pkg fetch` to retrieve and verify the locked regex
+source, then build `bsed` and try a substitution on a small config file:
 
 ```sh
+blood pkg fetch
 blood build -o bsed
 printf 'host=127.0.0.1\nport=8080\n' > server.conf
 ./bsed 's/^port=8080$/port=9090/' server.conf
@@ -89,6 +90,7 @@ replacing `sed` or editing `PATH`:
 
 ```sh
 prefix="$HOME/.local"
+blood pkg fetch           # or: blood pkg fetch --offline
 blood build --release -o bsed
 mkdir -p "$prefix/bin" "$prefix/share/man/man1"
 install -m 755 bsed "$prefix/bin/bsed"
@@ -121,5 +123,5 @@ can exit with a status mod 256).
 See the [manual page](man/bsed.1) (`mandoc man/bsed.1`) for command syntax,
 options, environment variables, and full exit-status details, the
 [compatibility guide](tests/upstream/README.md) for upstream suites and vendor
-differences, and the [performance report](PERFORMANCE.md) for benchmark
-methodology, allocation scaling, and limits.
+differences, and the [performance report](PERFORMANCE.md) for historical
+benchmark numbers, methodology, and allocation scaling.
