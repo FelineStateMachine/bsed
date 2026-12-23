@@ -228,7 +228,7 @@ priv struct CompileProblem {
     fatal: bool = false
 }
 
-priv fn compile_cli_regex(script: Script, opts: Options, utf8: bool, mut status: u8) -> Option<Matcher> needs { Rx, std.sys.Stdio } {
+priv fn compile_cli_regex(script: Script, opts: Options, utf8: bool, mut status: u8) -> Option<Matcher> needs { Rx, std.sys.Stdio, std.sys.Env } {
     let error = CompileProblem {}
     let strict = opts.gnu_cli && opts.dialect is .Posix
     let matcher = compile_patterns(script, opts.extended, utf8, opts.dialect, strict, opts.zero, opts.raw_script, mut error)
@@ -237,7 +237,7 @@ priv fn compile_cli_regex(script: Script, opts: Options, utf8: bool, mut status:
             status = 4
             std.sys.Stdio.eprintln("sed: ${error.message}")
         } else if opts.gnu_cli { std.sys.Stdio.eprintln("${script_location(opts, error.at)}${error.message}") }
-        else { std.sys.Stdio.eprintln("bsed: invalid regular expression or back-reference") }
+        else { report_script_diagnostic(opts, utf8, error.at, error.message) }
     }
     matcher
 }
@@ -269,7 +269,7 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
         }
         if code != 0 {
             if !source.is_empty() { error.message = regex_error_message(code.to_u8()) }
-            error.at = expr.at
+            error.at = if strict || dialect is .Gnu { expr.at } else { expr.begin }
             free_regex()
             return .None
         }
@@ -287,7 +287,8 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
         if step.command is .Substitute(sub) {
             let group = last_group(sub.replacement)
             if !strict && sub.regex != 0 && !Rx.valid(sub.regex, group) {
-                error.at = script.expressions[sub.regex - 1].at
+                let expr = script.expressions[sub.regex - 1]
+                error.at = if dialect is .Gnu { expr.at } else { sub.rhs }
                 error.message = "invalid reference \\$group on 's' command's RHS"
                 free_regex()
                 return .None

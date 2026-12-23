@@ -21,7 +21,8 @@ priv enum Address {
 // Regular expressions are indexed from one; zero reuses the last RE executed.
 priv struct Expression {
     source: str
-    at: u64 = 0
+    begin: u64 = 0 // First pattern byte, before escape normalization.
+    at: u64 = 0    // Consumed offset for GNU diagnostics.
     insensitive: bool = false
     multiline: bool = false
 }
@@ -29,6 +30,7 @@ priv struct Expression {
 priv struct Sub {
     regex: u64
     replacement: Vec<u8>
+    rhs: u64 = 0 // Start of the replacement in the original script.
     reuse_insensitive: bool = false
     occurrence: u64 = 1
     numbered: bool = false

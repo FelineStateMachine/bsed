@@ -206,7 +206,7 @@ priv fn open_destination(path: str, utf8: bool, dialect: Dialect, mut files: Vec
     // Mode 0666 before applying the process umask.
     let fd = try { std.os.open_bytes(name.view_of(), flags, 438)? } catch {
         err => {
-            std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: ${err.message()}")
+            std.sys.Stdio.eprintln("bsed: ${terminal_text(name.view_of())}: ${err.message()}")
             return false
         },
     }
@@ -258,7 +258,7 @@ priv fn close_destinations(files: Vec<Destination>) -> bool needs { std.sys.Fs, 
     for dest in files {
         try { std.sys.Fs.close(move std.os.from_raw(dest.raw))? } catch {
             std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("bsed: ${dest.path}: ${kind.message()}")
+                std.sys.Stdio.eprintln("bsed: ${terminal_text(dest.path)}: ${kind.message()}")
                 ok = false
             },
         }

@@ -113,7 +113,7 @@ priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
         } catch {
             std.sys.IoError { kind, .. } => {
                 let path = if files.len() == 0 { "-" } else { files[input.next - 1] }
-                std.sys.Stdio.eprintln("bsed: ${os_path(path, input.utf8).display_safe()}: ${kind.message()}")
+                std.sys.Stdio.eprintln("bsed: ${terminal_text(os_path(path, input.utf8).view_of())}: ${kind.message()}")
                 input.failed = true
             },
         }

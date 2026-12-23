@@ -16,9 +16,9 @@ priv fn resolve_path(path: str, utf8: bool) -> Option<str> needs { std.sys.Stdio
     let n = try { InPlace.resolve(raw.view_of(), mut out.slice_mut(0, 4096))? } catch {
         err => {
             if err.code == std.os.ELOOP {
-                std.sys.Stdio.eprintln("sed: couldn't follow symlink ${raw.display_safe()}: ${err.message()}")
+                std.sys.Stdio.eprintln("sed: couldn't follow symlink ${terminal_text(raw.view_of())}: ${err.message()}")
             } else {
-                std.sys.Stdio.eprintln("sed: couldn't readlink ${raw.display_safe()}: ${err.message()}")
+                std.sys.Stdio.eprintln("sed: couldn't readlink ${terminal_text(raw.view_of())}: ${err.message()}")
             }
             return .None
         },
@@ -85,7 +85,7 @@ priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> StartOut
     let name = os_path(path, utf8)
     let extension = os_path(suffix, utf8)
     let .Some(backup) = backup_name(name.view_of(), extension.view_of(), gnu) else {
-        std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: backup name too long")
+        std.sys.Stdio.eprintln("bsed: ${terminal_text(name.view_of())}: backup name too long")
         return .Refused
     }
     try {
@@ -99,19 +99,19 @@ priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> StartOut
             // symlink this way. ELOOP while pinning the parent is not a hint.
             if stage is .NotRegular && err.code == std.os.ELOOP {
                 let hint = if gnu { "; use --follow-symlinks to edit its target" } else { "" }
-                std.sys.Stdio.eprintln("bsed: refusing to edit symbolic link ${name.display_safe()}$hint")
+                std.sys.Stdio.eprintln("bsed: refusing to edit symbolic link ${terminal_text(name.view_of())}$hint")
                 .Refused
             } else if !gnu {
-                std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: cannot edit in place: ${err.message()}")
+                std.sys.Stdio.eprintln("bsed: ${terminal_text(name.view_of())}: cannot edit in place: ${err.message()}")
                 .Refused
             } else {
                 match stage {
                     .NotRegular => {
-                        std.sys.Stdio.eprintln("sed: couldn't edit ${name.display_safe()}: not a regular file")
+                        std.sys.Stdio.eprintln("sed: couldn't edit ${terminal_text(name.view_of())}: not a regular file")
                         .Refused
                     },
                     .Backup => {
-                        std.sys.Stdio.eprintln("sed: cannot rename ${name.display_safe()} to ${backup_path.display_safe()}: ${err.message()}")
+                        std.sys.Stdio.eprintln("sed: cannot rename ${terminal_text(name.view_of())} to ${terminal_text(backup_path.view_of())}: ${err.message()}")
                         .Refused
                     },
                     .Temp => {
@@ -119,7 +119,7 @@ priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> StartOut
                         .Refused
                     },
                     .Unreadable => {
-                        std.sys.Stdio.eprintln("sed: can't read ${name.display_safe()}: ${err.message()}")
+                        std.sys.Stdio.eprintln("sed: can't read ${terminal_text(name.view_of())}: ${err.message()}")
                         .Unreadable
                     },
                 }

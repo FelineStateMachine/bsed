@@ -29,12 +29,12 @@ priv fn decimal(text: str, mut at: u64) -> u64 fails { std.Malformed } {
     n
 }
 
-priv fn record_re(mut expressions: Vec<Expression>, move source: str, insensitive: bool, multiline: bool, at: u64) -> u64 fails { ParseFailure } {
+priv fn record_re(mut expressions: Vec<Expression>, move source: str, insensitive: bool, multiline: bool, begin: u64, at: u64) -> u64 fails { ParseFailure } {
     if source.is_empty() {
         if insensitive || multiline { fail ParseFailure { at, kind: .EmptyModifiers } }
         return 0
     }
-    expressions.push(Expression { source, insensitive, multiline, at })
+    expressions.push(Expression { source, insensitive, multiline, begin, at })
     expressions.len()
 }
 
@@ -82,6 +82,7 @@ priv fn parse_address(text: str, mut at: u64, mut expressions: Vec<Expression>, 
     let sep = try { delimiter(text, mut at, utf8, dialect)? } catch {
         std.Malformed { at: bad } => fail ParseFailure { at: bad, kind: .UnterminatedAddressRegex },
     }
+    let begin = at
     let source = try { field(text, mut at, sep, .Pattern, utf8, dialect)? } catch {
         ParseFailure { at: bad, kind } => fail ParseFailure { at: bad, kind },
         std.Malformed { at: bad } => fail ParseFailure { at: bad, kind: .UnterminatedAddressRegex },
@@ -99,7 +100,7 @@ priv fn parse_address(text: str, mut at: u64, mut expressions: Vec<Expression>, 
         }
         if !(dialect is .Gnu) { break }
     }
-    .Regex(record_re(mut expressions, move source, insensitive, multiline, at)?)
+    .Regex(record_re(mut expressions, move source, insensitive, multiline, begin, at)?)
 }
 
 // File arguments consume the remainder of the line, including semicolons.
@@ -120,6 +121,7 @@ priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, u
     let sep = try { delimiter(text, mut at, utf8, dialect)? } catch {
         std.Malformed { at: bad } => fail ParseFailure { at: bad, kind: .UnterminatedSubstitute },
     }
+    let begin = at
     let source = try {
         if ctx.strict { scan_field_with_context(text, mut at, sep, .Pattern, dialect, mut ctx)? }
         else { field(text, mut at, sep, .Pattern, utf8, dialect)? }
@@ -127,6 +129,7 @@ priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, u
         ParseFailure { at: bad, kind } => fail ParseFailure { at: bad, kind },
         std.Malformed { at: bad } => fail ParseFailure { at: bad, kind: .UnterminatedSubstitute },
     }
+    let rhs = at
     let raw = try { scan_field_with_context(text, mut at, sep, .Replacement, dialect, mut ctx)? } catch {
         std.Malformed { at: bad } => fail ParseFailure { at: bad, kind: .UnterminatedSubstitute },
     }
@@ -134,7 +137,7 @@ priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, u
     if dialect is .Gnu {
         replacement = normalize_gnu(replacement, .Replacement, at)?
     }
-    let sub = Sub { regex: 0, replacement }
+    let sub = Sub { regex: 0, replacement, rhs }
     let insensitive = false
     let multiline = false
     loop {
@@ -189,7 +192,7 @@ priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, u
     if dialect is .Bsd && sub.numbered && sub.global { fail ParseFailure { at, kind: .Generic } }
     sub.reuse_insensitive = source.is_empty() && insensitive && !(dialect is .Gnu)
     let expr_at = at
-    sub.regex = record_re(mut expressions, move source, insensitive && !sub.reuse_insensitive, multiline, expr_at)?
+    sub.regex = record_re(mut expressions, move source, insensitive && !sub.reuse_insensitive, multiline, begin, expr_at)?
     .Substitute(sub)
 }
 
@@ -466,12 +469,18 @@ priv fn parse_program(text: str, utf8: bool, dialect: Dialect, mut ctx: ParseCon
             }
         }
     }
-    if !groups.is_empty() { fail ParseFailure { at: 0, kind: .UnmatchedOpenBrace } }
+    if !groups.is_empty() {
+        let opening = if gnu || strict_posix { 0 } else { steps[groups[groups.len() - 1]].at }
+        fail ParseFailure { at: opening, kind: .UnmatchedOpenBrace }
+    }
     // All labels now have stable PCs, including those inside groups.
     for jump in jumps {
         let target = steps.len()
         if !jump.label.is_empty() {
-            let .Some(found) = labels.lookup(jump.label) else { fail ParseFailure { at, kind: .Generic } }
+            let .Some(found) = labels.lookup(jump.label) else {
+                if gnu || strict_posix { fail ParseFailure { at, kind: .Generic } }
+                fail ParseFailure { at: steps[jump.pc].at, kind: .UnknownLabel }
+            }
             target = found
         }
         if steps[jump.pc].command is .Branch(_) {
@@ -489,7 +498,7 @@ priv fn parse(text: str) -> Option<Script> {
     try { .Some(parse_script(text, true)?) } catch { std.Malformed { .. } => .None }
 }
 
-priv fn parse_cli_script(opts: Options, utf8: bool) -> Option<Script> needs { std.sys.Stdio } {
+priv fn parse_cli_script(opts: Options, utf8: bool) -> Option<Script> needs { std.sys.Stdio, std.sys.Env } {
     let ctx = ParseContext { raw_script: opts.raw_script, strict: opts.gnu_cli && opts.dialect is .Posix, sources: opts.sources.clone() }
     try {
         let script = parse_program(opts.script, utf8 && !opts.raw_script, opts.dialect, mut ctx)?
@@ -501,7 +510,14 @@ priv fn parse_cli_script(opts: Options, utf8: bool) -> Option<Script> needs { st
             if opts.gnu_cli || opts.dialect is .Gnu {
                 std.sys.Stdio.eprintln("${script_location(opts, at)}${parse_reason(kind)}")
             } else {
-                std.sys.Stdio.eprintln("bsed: invalid script near offset $at")
+                // A missing delimiter belongs just past the last parsed byte.
+                let missing = kind is .UnterminatedSubstitute || kind is .UnterminatedTranslate || kind is .UnterminatedAddressRegex
+                let target = if missing || at == 0 { at } else { at - 1 }
+                let message = if kind is .UnknownCommand(b) && b >= 128 {
+                    let name = source_fragment(opts.script[target..advance_char(opts.script, target)], utf8)
+                    "unknown command: '$name'"
+                } else { parse_reason(kind) }
+                report_script_diagnostic(opts, utf8, target, message)
             }
             .None
         },
@@ -509,7 +525,7 @@ priv fn parse_cli_script(opts: Options, utf8: bool) -> Option<Script> needs { st
             if opts.gnu_cli || opts.dialect is .Gnu {
                 std.sys.Stdio.eprintln("${script_location(opts, at)}invalid script")
             } else {
-                std.sys.Stdio.eprintln("bsed: invalid script near offset $at")
+                report_script_diagnostic(opts, utf8, at, "invalid script")
             }
             .None
         },

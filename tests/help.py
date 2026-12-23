@@ -22,7 +22,7 @@ HELP_MARKERS = {
 
 def run(args, env_mode=None, data=b'', status=0):
     global count
-    env = {'LC_ALL': 'C'}
+    env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}
     if env_mode is not None:
         env['BSED_MODE'] = env_mode
     p = subprocess.run([sed, *args], input=data, capture_output=True, timeout=5, env=env)

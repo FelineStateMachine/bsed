@@ -37,6 +37,7 @@ priv enum ParseErrorKind {
     IncompleteCommand
     MissingCommand
     DuplicateLabel
+    UnknownLabel
 }
 
 @derive(Copy)
@@ -46,6 +47,7 @@ priv struct ParseFailure {
 }
 
 priv fn ascii_text(b: u8) -> str {
+    if b < 32 || b >= 127 { return terminal_text([b], false) }
     let s = ""
     std.text.push_scalar(mut s, b.to_u32())
     s
@@ -85,6 +87,7 @@ priv fn parse_reason(kind: ParseErrorKind) -> str {
         .IncompleteCommand => "incomplete command",
         .MissingCommand => "missing command",
         .DuplicateLabel => "duplicate label",
+        .UnknownLabel => "branch to undefined label",
     }
 }
 
@@ -97,7 +100,7 @@ test "diagnostic wording covers GNU parser reasons" {
 }
 
 test "CLI parser emits GNU single-expression diagnostics" {
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
         let first = Options { quiet: false, extended: false, script: "s/./x/pp", files: [], dialect: .Gnu }
         assert parse_cli_script(first, true) is .None
         assert std.sys.Stdio.Capture.stderr_text()?.ends_with(
@@ -113,11 +116,12 @@ test "CLI parser emits GNU single-expression diagnostics" {
     }
 }
 
-test "CLI parser keeps generic POSIX parse diagnostics" {
-    provide { std.sys.Stdio.Capture } {
+test "CLI parser reports source and caret for POSIX parse failures" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
         let opts = Options { quiet: false, extended: false, script: "l11", files: [], dialect: .Posix }
         assert parse_cli_script(opts, true) is .None
-        assert std.sys.Stdio.Capture.stderr_text()? == "bsed: invalid script near offset 2\n"
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "bsed: -e expression #1, line 1, column 2: extra characters after command\n  1 | l11\n    |  ^\n"
     }
 }
 
@@ -134,4 +138,86 @@ priv fn emit_warnings(ctx: ParseContext) needs { std.sys.Stdio } {
     for b in ctx.warnings {
         std.sys.Stdio.eprintln("sed: warning: using \"\\${ascii_text(b)}\" in the 's' command is not portable")
     }
+}
+
+// Parser positions index the internal string. In the C locale it uses one
+// scalar per byte. Report original byte columns but align the caret in
+// terminal cells, after escaping controls. Only render a bounded window.
+priv fn source_fragment(text: str, utf8: bool) -> str {
+    if utf8 { return terminal_text(text) }
+    terminal_text(decode_bytes(text), false)
+}
+
+priv fn invalid_encoding(sources: Vec<ScriptSource>, script: [u8], at: u64) needs { std.sys.Stdio } {
+    for source in sources {
+        if at < source.start || at >= source.end { continue }
+        let line: u64 = 1
+        let start = source.start
+        for i in start..at {
+            if script[i] == '\n' { line += 1; start = i + 1 }
+        }
+        let location = if source.expression > 0 { "-e expression #${source.expression}" }
+            else { "file ${terminal_text(source.file)}" }
+        let column = at - start + 1
+        std.sys.Stdio.eprintln("bsed: $location, line $line, column $column: script is not valid UTF-8; use LC_ALL=C for bytes")
+        return
+    }
+    std.sys.Stdio.eprintln("bsed: script is not valid UTF-8")
+}
+
+priv fn highlight_caret() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(2) { return false }
+    let term = std.sys.Env.var("TERM") ?? ""
+    !term.is_empty() && term != "dumb" && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+}
+
+priv fn report_script_diagnostic(opts: Options, utf8: bool, at: u64, message: str) needs { std.sys.Stdio, std.sys.Env } {
+    let script = opts.script
+    let start: u64 = 0
+    let end = script.len()
+    let expression: u64 = 1
+    let file = ""
+    for source in opts.sources {
+        if source.start > at { break }
+        start = source.start
+        end = source.end
+        expression = source.expression
+        file = source.file.clone()
+    }
+    let target = std.num.min(at, end)
+    while target > start && target < end && (script.byte(target) & 0xc0) == 0x80 { target -= 1 }
+    let line: u64 = 1
+    let line_start = start
+    for i in start..target {
+        if script.byte(i) == '\n' { line += 1; line_start = i + 1 }
+    }
+    let column = 1 + (if utf8 { target - line_start } else { char_count(script[line_start..target]) })
+    let location = if expression > 0 { "-e expression #$expression" }
+        else { "file ${source_fragment(file, utf8)}" }
+    let left = if target > line_start + 32 { target - 32 } else { line_start }
+    while left < target && (script.byte(left) & 0xc0) == 0x80 { left += 1 }
+    let before = source_fragment(script[left..target], utf8)
+    while std.text.str_width(before) > 32 {
+        left = advance_char(script, left)
+        before = source_fragment(script[left..target], utf8)
+    }
+    if left > line_start { before = "...$before" }
+    let right = target
+    while right < end && right < target + 48 && script.byte(right) != '\n' {
+        right = advance_char(script, right)
+    }
+    let after = source_fragment(script[target..right], utf8)
+    let caret = std.text.str_width(before)
+    while caret + std.text.str_width(after) > 68 {
+        right -= 1
+        while right > target && (script.byte(right) & 0xc0) == 0x80 { right -= 1 }
+        after = source_fragment(script[target..right], utf8)
+    }
+    if right < end && script.byte(right) != '\n' { after.push("...") }
+    let pad = ""
+    for _ in 0..("$line").len() { pad.push(" ") }
+    let spaces = ""
+    for _ in 0..caret { spaces.push(" ") }
+    let pointer = if highlight_caret() { "\x1b[1;31m^\x1b[0m" } else { "^" }
+    std.sys.Stdio.eprintln("bsed: $location, line $line, column $column: $message\n  $line | $before$after\n  $pad | $spaces$pointer")
 }

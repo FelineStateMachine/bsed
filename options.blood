@@ -58,7 +58,7 @@ priv fn add_script_file(value: str, utf8: bool, mut script: std.bytes.Bytes) -> 
         }
     } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("bsed: cannot read script file: ${path.display_safe()}")
+            std.sys.Stdio.eprintln("bsed: cannot read script file: ${terminal_text(path.view_of())}")
             return false
         },
     }
@@ -153,7 +153,7 @@ priv fn mode_info(dialect: Dialect, version: bool) -> Option<Options> needs { st
 }
 
 priv fn invalid_option(arg: str, utf8: bool, hint: str) -> Option<Options> needs { std.sys.Stdio } {
-    let shown = os_path(arg, utf8).display_safe()
+    let shown = terminal_text(os_path(arg, utf8).view_of())
     std.sys.Stdio.eprintln("bsed: invalid option: ${shown}")
     if !hint.is_empty() { std.sys.Stdio.eprintln("  $hint") }
     .None
@@ -353,9 +353,9 @@ priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_e
         return .None
     }
     let text = try { std.bytes.to_str(script)? } catch {
-        std.Malformed { .. } => {
+        std.Malformed { at } => {
             if !(opts.dialect is .Gnu) {
-                std.sys.Stdio.eprintln("bsed: script is not valid UTF-8")
+                invalid_encoding(sources, script, at)
                 return .None
             }
             // Keep malformed script bytes losslessly, without changing the
@@ -405,7 +405,7 @@ priv fn script_location(opts: Options, at: u64) -> str {
         if opts.script.byte(pos) == '\n' { line += 1 }
         pos += 1
     }
-    return "sed: file ${source.file} line ${line}: "
+    return "sed: file ${terminal_text(source.file)} line ${line}: "
 }
 
 test "options stop at the first operand or double dash" {
