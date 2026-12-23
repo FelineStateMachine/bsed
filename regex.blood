@@ -30,6 +30,27 @@ priv fn last_group(replacement: [u8]) -> u64 {
     highest
 }
 
+// libc still validates each pattern. A literal has no case folding,
+// operators or captures. Bound needle length: std.bytes.find has a worst
+// case proportional to the product of the two lengths for repetitive text.
+priv enum Program {
+    Libc
+    Literal(Vec<u8>)
+    Backref(Bre)
+}
+
+priv fn literal_pattern(source: [u8]) -> bool {
+    if source.is_empty() || source.len() > 64 { return false }
+    for b in source {
+        if b >= 128 || b == 0 { return false }
+        match b {
+            '\\' | '^' | '$' | '.' | '*' | '[' | ']' | '(' | ')' | '{' | '}' | '+' | '?' | '|' => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
 // RE indices are shared by address and substitution instructions. Remember
 // the last one executed (including misses), not the last one in script order.
 priv struct Matcher {
@@ -40,7 +61,7 @@ priv struct Matcher {
     strict: bool = false
     nul_lines: Vec<bool> = []
     record_begin: u64 = 0
-    programs: Vec<Option<Bre>>
+    programs: Vec<Program>
     retries: Vec<BreRetry> = []
 }
 
@@ -223,7 +244,7 @@ priv fn compile_cli_regex(script: Script, opts: Options, utf8: bool, mut status:
 
 priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Dialect,
     strict: bool, zero: bool, raw_script: bool, mut error: CompileProblem) -> Option<Matcher> needs { Rx } {
-    let programs: Vec<Option<Bre>> = []
+    let programs: Vec<Program> = []
     let nul_lines: Vec<bool> = []
     if !Rx.prepare(script.expressions.len()) { return .None }
     let allow_fold = for step in script.steps {
@@ -242,7 +263,7 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
         let code = Rx.add(source, extended, expr.insensitive, allow_fold, dialect is .Bsd || strict, dialect is .Gnu, multiline && !zero)
         if code == 10 && dialect is .Gnu && !expr.insensitive && !expr.multiline {
             if compile_bre(source, extended, true) is .Some(program) && Rx.native(program.captures) {
-                programs.push(.Some(move program))
+                programs.push(.Backref(move program))
                 continue
             }
         }
@@ -252,10 +273,13 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
             free_regex()
             return .None
         }
-        if std.os.macos() && !strict && !expr.insensitive && !expr.multiline && (!extended || dialect is .Gnu) {
-            programs.push(compile_bre(source, extended))
+        if !expr.insensitive && !expr.multiline && literal_pattern(source) {
+            programs.push(.Literal(move source))
+        } else if std.os.macos() && !strict && !expr.insensitive && !expr.multiline &&
+            (!extended || dialect is .Gnu) && compile_bre(source, extended) is .Some(program) {
+            programs.push(.Backref(move program))
         } else {
-            programs.push(.None)
+            programs.push(.Libc)
         }
     }
     // Empty REs are resolved and checked at execution time.
@@ -281,15 +305,23 @@ priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: 
     let local_fold = fold && !(matcher.dialect is .Bsd)
     let id = matcher.last
     if id == 0 || id > matcher.programs.len() { return -1 }
-    if !local_fold && matcher.programs[id - 1] is .Some(program) {
+    let program = matcher.programs[id - 1]
+    if !local_fold && !(program is .Libc) {
         // An all-ASCII subject has the same character boundaries in UTF-8.
         // Check once per substitution, not once per global match.
         if start == 0 {
             matcher.byte_line = !matcher.utf8 || std.bytes.find_non_ascii(line, 0, line.len()) == line.len()
         }
         if matcher.byte_line {
-            if !Rx.valid(id, pairs.len() / 2 - 1) { return -1 }
-            return exec_bre(program, line, start, mut pairs, mut matcher.retries)
+            if pairs.len() > 2 && !Rx.valid(id, pairs.len() / 2 - 1) { return -1 }
+            if program is .Literal(needle) {
+                let found = std.bytes.find(line, start, line.len(), needle)
+                if found == line.len() { return 0 }
+                pairs[0] = found
+                pairs[1] = found + needle.len()
+                return 1
+            }
+            if program is .Backref(bre) { return exec_bre(bre, line, start, mut pairs, mut matcher.retries) }
         }
     }
     if matcher.nul_lines[id - 1] {
@@ -578,5 +610,26 @@ test "BRE backreference search reuses matcher retry scratch across records" {
         assert std.u64.black_box(ok) == 64
         assert std.perf.heap_allocs() == before
         free_regex()
+    }
+}
+
+test "literal search preserves match offsets, empty RE reuse and capture validation" {
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [
+            Expression { source: "aba" }, Expression { source: "a.a" },
+            Expression { source: "aba", insensitive: true },
+        ] }
+        let .Some(matcher) = compile_regex(script, false, true) else { assert false; return }
+        defer free_regex()
+        assert matcher.programs[0] is .Literal(_)
+        assert matcher.programs[1] is .Libc && matcher.programs[2] is .Libc
+        let out = std.bytes.Bytes.new()
+        let sub = Sub { regex: 0, replacement: std.bytes.of_str("[&]"), global: true }
+        assert matches(mut matcher, 1, "miss") == 0
+        assert substitute(mut matcher, sub, "ababa\x00aba", mut out) == 1
+        assert std.bytes.eq(out, "[aba]ba\x00[aba]")
+        assert substitute(mut matcher, sub, "éaba", mut out) == 1 && std.bytes.eq(out, "é[aba]")
+        sub.replacement = std.bytes.of_str("\\1")
+        assert substitute(mut matcher, sub, "aba", mut out) == -1
     }
 }
