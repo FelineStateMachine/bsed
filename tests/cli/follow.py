@@ -12,7 +12,7 @@ count = 0
 def run(args, data=b'', mode='gnu', status=0):
     global count
     p = subprocess.run([sed, *args], input=data, capture_output=True, timeout=5,
-                       env={'LC_ALL': 'C', 'BSED_MODE': mode})
+                       env={'LC_ALL': 'C', 'BSED_MODE': mode, 'PATH': os.environ['PATH']})
     if p.returncode != status:
         raise AssertionError((args, p.returncode, status, p.stderr, p.stdout))
     count += 1
@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix='bsed follow ') as directory:
     (root / 'parent').symlink_to('original')
     (root / 'original/file').write_bytes(b'old')
     (root / 'other/file').write_bytes(b'untouched')
-    run(['-i.bak', 'e /bin/rm parent && /bin/ln -s other parent\ns/old/new/', 'parent/file'])
+    run(['-i.bak', 'e rm parent && ln -s other parent\ns/old/new/', 'parent/file'])
     assert (root / 'parent').readlink() == Path('other')
     assert (root / 'original/file').read_bytes() == b'new'
     assert (root / 'original/file.bak').read_bytes() == b'old'
@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory(prefix='bsed follow ') as directory:
 
     # Refuse both an in-place modification and an inode replacement. A
     # failed commit must leave the writer's result and prior backup intact.
-    for change in ('printf changed > edited', 'printf changed > fresh && /bin/mv fresh edited'):
+    for change in ('printf changed > edited', 'printf changed > fresh && mv fresh edited'):
         (root / 'edited').write_bytes(b'old\n')
         (root / 'edited.bak').write_bytes(b'prior')
         p = run(['-i.bak', 'e ' + change, 'edited'], status=2)

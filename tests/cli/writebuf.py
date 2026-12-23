@@ -16,7 +16,7 @@ def check(args, data=b'', want=b'', files=None, status=0, mode='gnu', stdout=sub
     global count
     with tempfile.TemporaryDirectory(prefix='bsed writebuf ') as directory:
         p = subprocess.run([sed, *args], input=data, timeout=5, cwd=directory,
-                           env={'LC_ALL': 'C', 'BSED_MODE': mode},
+                           env={'LC_ALL': 'C', 'BSED_MODE': mode, 'PATH': os.environ['PATH']},
                            stdout=stdout, stderr=subprocess.PIPE)
         assert p.returncode == status and p.stdout == want, (args, p.returncode, p.stdout, p.stderr)
         for name, expected in (files or {}).items():
