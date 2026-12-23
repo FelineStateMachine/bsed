@@ -1,7 +1,7 @@
 namespace bsed
 
 // Pure Blood in-place edit transaction. All path operations use pinned parent
-// directories and raw byte names; only the few libc calls std.os does not
+// directories and raw byte names; only the few OS calls std.os does not
 // expose stay in the typed extern service InPlace.
 
 priv struct InPlacePin {
@@ -294,7 +294,7 @@ priv fn prepare_inplace(txn: InPlaceTxn) needs { InPlace, std.os.Libc } fails { 
     }
 }
 
-priv fn make_backup(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc } fails { std.os.Errno } {
+priv fn make_backup(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc, InPlace } fails { std.os.Errno } {
     let prior_opt: Option<std.sys.CStat> = try {
         .Some(fstatat_raw(txn.backup.dir, txn.backup.name.view_of())?)
     } catch {
@@ -308,6 +308,7 @@ priv fn make_backup(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc } fails
             fail inplace_errno(std.os.EINVAL)
         }
     }
+    if std.os.windows() { return win_install(txn, txn.backup, true)? }
     let stage = std.bytes.Bytes.with_capacity(24)
     random_name(mut stage)?
     link_at_raw(txn.source.dir, txn.source.name.view_of(), txn.source.dir, stage.view_of())?
@@ -332,10 +333,11 @@ priv fn make_backup(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc } fails
     fail inplace_errno(saved)
 }
 
-priv fn install_inplace(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc } fails { std.os.Errno } {
+priv fn install_inplace(txn: InPlaceTxn) needs { std.sys.Random, std.os.Libc, InPlace } fails { std.os.Errno } {
     if txn.backup.dir >= 0 { make_backup(txn)? }
     verify_at(txn.source.dir, txn.source.name.view_of(), txn.original)?
     verify_at(txn.source.dir, txn.temp.view_of(), txn.created)?
+    if std.os.windows() { return win_install(txn, txn.source, false)? }
     rename_at_raw(txn.source.dir, txn.temp.view_of(), txn.source.dir, txn.source.name.view_of())?
 }
 

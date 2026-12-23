@@ -49,9 +49,27 @@ def compile_editor(target, exe, work):
         # std.sys.spawn_child imports posix_spawn_file_actions_addchdir_np.
         cc = ['zig', 'cc', '-target', f'{cpu}-linux-gnu.2.29', '-fPIC', '-pie',
               '-Wl,--gc-sections', '-Wl,-z,relro,-z,now', '-s']
+        if arch == 'x86_64':
+            # Rosetta's ELF loader can fault on a non-page-aligned, purely
+            # zero-fill PT_LOAD after RELRO. Give that segment a file byte.
+            layout = work / 'data.ld'
+            layout.write_text('SECTIONS { .data : { BYTE(0) } } INSERT BEFORE .bss;\n')
+            cc.extend(['-T', layout])
     else:
+        # MinGW passes a copy of argv to main. Blood 0.0.19 recognizes a
+        # process command line by UCRT pointer identity; the copy looks like
+        # test arguments and selects ANSI bytes instead of GetCommandLineW.
+        entry, = ir.glob('*-entry.ll')
+        data = entry.read_text()
+        store = 'store ptr %argv, ptr @__blood_argv, align 8'
+        if data.count(store) != 1:
+            raise RuntimeError('unexpected Blood Windows startup ABI')
+        entry.write_text(data.replace(store, '''%argv_slot = call ptr @__p___argv()
+  %ucrt_argv = load ptr, ptr %argv_slot, align 8
+  store ptr %ucrt_argv, ptr @__blood_argv, align 8''') +
+                         '\ndeclare ptr @__p___argv() nounwind\n')
         cc = ['zig', 'cc', '-target', f'{cpu}-windows-gnu', '-Wl,--stack,8388608', '-s',
-              '-lkernel32', '-lbcrypt', '-lws2_32', '-lapi-ms-win-core-synch-l1-2-0']
+              '-lntdll', '-lkernel32', '-lbcrypt', '-lws2_32', '-lapi-ms-win-core-synch-l1-2-0']
     sp.run([*cc, *flags, *modules, '-o', exe], check=True)
 
 

@@ -1,0 +1,49 @@
+namespace bsed
+
+// Blood 0.0.19's rename_at_bytes returns ENOSYS on Windows. FileRenameInformation
+// (10) and FileLinkInformation (11) share the same 64-bit layout. Both take a
+// pinned destination directory, a single UTF-16 leaf and ReplaceIfExists.
+priv fn win_replace(handle: u64, root: u64, leaf: [u8], link: bool) -> i32 needs { InPlace } {
+    let name = try { std.bytes.to_str(leaf)? } catch {
+        std.Malformed { .. } => return std.os.EINVAL,
+    }
+    let units = std.utf16.utf8_to_utf16(name)
+    if units.len() == 0 || units.len() > 32767 { return std.os.EINVAL }
+    let words = (20 + units.len() * 2 + 7) / 8
+    provide { std.mem.Arena } {
+        let buf = std.slice.new<u64>(words, 0)
+        buf[0] = 1
+        buf[1] = root
+        buf[2] = units.len() * 2
+        for i in 0..units.len() {
+            let offset = i + 10
+            buf[offset / 4] |= units[i].to_u64() << ((offset % 4) * 16)
+        }
+        let iosb = std.slice.new<u64>(2, 0)
+        // DELETE | SYNCHRONIZE, share read/write/delete, never follow
+        // a reparse point. Reopen the verified file, not its pathname.
+        let file = InPlace.reopen(handle, 0x110000, 7, 0x200000)
+        if file == 0xffffffffffffffffu64 { return std.sys.win32_error_to_errno(InPlace.last_error()) }
+        let status = InPlace.set_info(file, mut iosb, buf, (words * 8).to_u32(), if link { 11 } else { 10 })
+        let _ = InPlace.close(file)
+        if status != 0 { return std.sys.win32_error_to_errno(InPlace.error(status)) }
+    }
+    0
+}
+
+priv fn win_install(txn: InPlaceTxn, dest: InPlacePin, link: bool) needs { std.os.Libc, InPlace } fails { std.os.Errno } {
+    let name = if link { txn.source.name.view_of() } else { txn.temp.view_of() }
+    let expected = if link { txn.original } else { txn.created }
+    let raw = open_at_raw(txn.source.dir, name, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)?
+    let fd = std.os.from_raw(raw)
+    defer { std.os.close_quiet(move fd) }
+    if !same_stat(fd.fstat()?, expected) { fail inplace_errno(std.os.EBUSY) }
+    let dir = std.os.DirFd.from_raw(dest.dir)
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    let err = std.os.with_win32_handle(dir.borrow(), |root| {
+        std.os.with_win32_handle(fd.borrow(), |handle| {
+            win_replace(handle, root, dest.name.view_of(), link)
+        }) ?? std.os.EBADF
+    }) ?? std.os.EBADF
+    if err != 0 { fail inplace_errno(err) }
+}

@@ -5,5 +5,9 @@ Package {
     src: "src"
     toolchain: "0.0.19"
     deps: [Dep { name: "regex", source: .Blood, caps: [] }]
-    ffi: Ffi { symbols: ["readlink", "fchown"] }
+    ffi: Ffi {
+        symbols: ["readlink", "fchown", "ReOpenFile", "CloseHandle", "GetLastError",
+                  "RtlNtStatusToDosError", "NtSetInformationFile"]
+        windows: Link { libs: ["ntdll"] }
+    }
 }

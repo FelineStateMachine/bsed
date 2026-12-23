@@ -1,10 +1,14 @@
 namespace bsed
 
-// Minimal libc primitives not exposed by std.os; all transaction logic is
-// implemented in pure Blood in inplace_fs.blood.
+// Minimal libc primitives and Windows operations not exposed by std.os.
 priv extern service InPlace {
     fn readlink(path: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink"
     fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn reopen(handle: u64, access: u32, share: u32, flags: u32) -> u64 = "ReOpenFile"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+    fn error(status: u32) -> u32 = "RtlNtStatusToDosError"
+    fn set_info(handle: u64, @ptr mut iosb: [u64], @ptr info: [u64], size: u32, kind: u32) -> u32 = "NtSetInformationFile"
 }
 
 // Return the final symlink target as internal path text, preserving raw
