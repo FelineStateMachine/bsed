@@ -4,7 +4,7 @@ namespace bsed
 // interpreter never uses a shell. Pass bytes without encoding conversion;
 // NUL cannot be part of an argv element, so refuse it rather than executing
 // a truncated prefix. As in GNU sed, child exit status is not sed's status.
-priv fn shell_output(command: [u8], capture: bool, mut result: std.bytes.Bytes, mut out: Output)
+priv fn shell_output(shell: str, command: [u8], capture: bool, mut result: std.bytes.Bytes, mut out: Output)
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, DestinationError } {
     if command.find_byte(0, command.len(), 0) != command.len() {
         std.sys.Stdio.eprintln("bsed: shell command contains NUL")
@@ -13,7 +13,7 @@ priv fn shell_output(command: [u8], capture: bool, mut result: std.bytes.Bytes, 
     if !capture { separate(mut out) }
     flush_output(mut out)?
     let argv: Vec<std.bytes.Bytes> = []
-    for arg in ["/bin/sh", "-c"] {
+    for arg in [shell.clone(), "-c"] {
         let bytes = std.bytes.Bytes.new()
         bytes.push_str(arg)
         argv.push(move bytes)
@@ -45,36 +45,54 @@ priv fn shell_output(command: [u8], capture: bool, mut result: std.bytes.Bytes, 
     }
 }
 
-// There is no POSIX shell on native Windows. Never reinterpret a sed
-// program's shell commands with cmd.exe or resolve /bin/sh on a local drive.
-priv fn forbidden_command(command: Command, sandbox: bool, windows: bool) -> bool {
-    match command {
-        .Evaluate(_) => sandbox || windows,
-        .Read(_) | .ReadFirst(_) | .ReadLine(_) | .Write(_) | .WriteFirst(_) => sandbox,
-        .Substitute(sub) => ((sandbox || windows) && sub.evaluate) || (sandbox && !sub.write.is_empty()),
-        _ => false,
-    }
+// Never look up a command interpreter in the working directory or on PATH.
+priv fn windows_shell_path(path: str) -> bool {
+    if !(std.path.parse_win_prefix(std.bytes.of_str(path).view_of()).kind is .DriveAbs) { return false }
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with("/sh.exe") || lower.ends_with("\\sh.exe")
 }
 
-// Check the complete script before opening any w destination or input file.
-priv fn sandbox_allows(script: Script, opts: Options) -> bool needs { std.sys.Stdio } {
+// Check the whole script before opening a w destination or data input. Resolve
+// an explicitly selected Windows shell once, only for scripts that need one.
+priv fn check_effects(script: Script, mut opts: Options) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     if !opts.sandbox && !std.os.windows() { return true }
     for step in script.steps {
-        if forbidden_command(step.command, opts.sandbox, std.os.windows()) {
-            let reason = if opts.sandbox { "e/r/w commands disabled in sandbox mode" }
-                else { "shell execution is not available on Windows" }
-            std.sys.Stdio.eprintln("${script_location(opts, step.at)}$reason")
-            return false
+        let shell = match step.command {
+            .Evaluate(_) => true,
+            .Substitute(sub) => sub.evaluate,
+            _ => false,
+        }
+        if opts.sandbox {
+            let file = match step.command {
+                .Read(_) | .ReadFirst(_) | .ReadLine(_) | .Write(_) | .WriteFirst(_) => true,
+                .Substitute(sub) => !sub.write.is_empty(),
+                _ => false,
+            }
+            if shell || file {
+                std.sys.Stdio.eprintln("${script_location(opts, step.at)}e/r/w commands disabled in sandbox mode")
+                return false
+            }
+        } else if shell {
+            let path = std.sys.Env.var("BSED_SHELL") ?? ""
+            let valid = windows_shell_path(path) && (try {
+                std.sys.Fs.stat(path)?.kind is .File
+            } catch { std.sys.IoError { .. } => false })
+            if !valid {
+                std.sys.Stdio.eprintln("${script_location(opts, step.at)}set BSED_SHELL to the absolute path of a trusted sh.exe")
+                return false
+            }
+            opts.shell = path
+            return true
         }
     }
     true
 }
 
-test "Windows rejects evaluation without imposing GNU sandbox on ordinary writes" {
-    assert forbidden_command(.Evaluate(.None), false, true)
-    assert forbidden_command(.Substitute(Sub { regex: 0, replacement: [], evaluate: true }), false, true)
-    assert !forbidden_command(.Evaluate(.None), false, false)
-    let write = Command.Substitute(Sub { regex: 0, replacement: [], write: "file" })
-    assert !forbidden_command(write, false, true)
-    assert forbidden_command(write, true, true)
+test "Windows shell must name sh.exe on a specific drive" {
+    assert windows_shell_path("C:\\Program Files\\Git\\bin\\sh.exe")
+    assert windows_shell_path("D:/bin/SH.EXE")
+    assert !windows_shell_path("sh.exe")
+    assert !windows_shell_path("D:sh.exe")
+    assert !windows_shell_path("/bin/sh.exe")
+    assert !windows_shell_path("C:\\Windows\\System32\\cmd.exe")
 }

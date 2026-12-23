@@ -27,6 +27,7 @@ priv struct Options {
     lazy: bool = false
     follow: bool = false
     sandbox: bool = false
+    shell: str = "/bin/sh"
     debug: bool = false
     inspection: Inspection = .Run
     gnu_cli: bool = false

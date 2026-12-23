@@ -81,9 +81,9 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 },
                 .Evaluate(command) => {
                     if command is .Some(text) {
-                        shell_output(text, false, mut scratch, mut out)?
+                        shell_output(opts.shell, text, false, mut scratch, mut out)?
                     } else {
-                        shell_output(pattern.data, true, mut scratch, mut out)?
+                        shell_output(opts.shell, pattern.data, true, mut scratch, mut out)?
                         std.mem.swap(mut pattern.data, mut scratch)
                         pattern.terminated = true
                     }
@@ -199,7 +199,7 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                         std.mem.swap(mut pattern.data, mut scratch)
                         if sub.print && !sub.print_after { emit(mut out, pattern.data, pattern.terminated) }
                         if sub.evaluate {
-                            shell_output(pattern.data, true, mut scratch, mut out)?
+                            shell_output(opts.shell, pattern.data, true, mut scratch, mut out)?
                             std.mem.swap(mut pattern.data, mut scratch)
                         }
                         if sub.print_after { emit(mut out, pattern.data, pattern.terminated) }

@@ -96,7 +96,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc,
         let .Some(opts) = cli_options(utf8) else { return 1 }
         if opts.info { return opts.info_status }
         let .Some(script) = parse_cli_script(opts, utf8) else { return 1 }
-        if !sandbox_allows(script, opts) { return 1 }
+        if !check_effects(script, mut opts) { return 1 }
         let compile_status: u8 = 1
         let .Some(matcher) = compile_cli_regex(script, opts, utf8, mut compile_status) else { return compile_status }
         // Inspection shares normal option, sandbox and regex validation. Stop
