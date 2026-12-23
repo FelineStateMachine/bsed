@@ -136,6 +136,8 @@ CORE_ERE = [
     ('optional-capture', ['-E', r's/a(b)?/<\1>/g'], b'a ab\n', b'<> <b>\n'),
     ('captures', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'], b'a:1 bb:22\n',
      b'1=a 22=bb\n'),
+    ('capture-start-context', ['-E', r's/(^b)|(b)/[\1|\2]/g'], b'ab\n', b'a[|b]\n'),
+    ('capture-word-context', ['-E', r's/(a$)|(a)/[\1|\2]/g'], b'ba xa', b'b[|a] x[a|]'),
     ('nine-captures', ['-E', r's/(.)(.)(.)(.)(.)(.)(.)(.)(.)/\9\1/'],
      b'abcdefghi\n', b'ia\n'),
     ('interval', ['-E', r's/[0-9]{3}/[&]/'], b'12/3456\n', b'12/[345]6\n'),

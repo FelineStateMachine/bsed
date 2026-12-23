@@ -8,6 +8,7 @@ priv struct Lowered {
     backrefs: bool
     lazy: bool
     right_context: bool
+    left_context: bool
     reference_bound: u64
 }
 
@@ -119,6 +120,7 @@ priv fn lower_pattern(src: [u8], extended: bool, utf8: bool, bsd: bool, gnu: boo
     let backrefs = false
     let lazy = false
     let right_context = false
+    let left_context = false
     let alternatives = false
     // Conservative upper bound for finite alternative/backreference search.
     // One scalar per token and at most the entire prefix per reference.
@@ -194,7 +196,7 @@ priv fn lower_pattern(src: [u8], extended: bool, utf8: bool, bsd: bool, gnu: boo
         } else if !escaped && (c == '^' || c == '$') && (extended ||
             (c == '^' && branch) || (c == '$' && (at == src.len() ||
             (at + 1 < src.len() && src[at] == '\\' && (src[at + 1] == ')' || src[at + 1] == '|'))))) {
-            if c == '$' { right_context = true }
+            if c == '$' { right_context = true } else { left_context = true }
             // Darwin keeps the first bare anchor among competing empty
             // branches in the same ERE. Leave the other branches intact.
             if bsd && extended && branch && (at == src.len() || src[at] == '|' || src[at] == ')') {
@@ -210,6 +212,7 @@ priv fn lower_pattern(src: [u8], extended: bool, utf8: bool, bsd: bool, gnu: boo
         else if escaped && !bsd && (c == 'w' || c == 'W' || c == 's' || c == 'S' || c == 'b' || c == 'B' || c == '<' || c == '>' || c == '`' || c == '\'') {
             out.push_byte('\\')
             if c != 'w' && c != 'W' && c != 's' && c != 'S' && c != '`' { right_context = true }
+            if c == 'b' || c == 'B' || c == '<' || c == '>' || c == '`' { left_context = true }
             out.push_byte(if c == '`' { 'A' } else if c == '\'' { 'z' } else { c })
         } else { pattern_literal(mut out, c, utf8) }
         repeatable = true
@@ -218,5 +221,5 @@ priv fn lower_pattern(src: [u8], extended: bool, utf8: bool, bsd: bool, gnu: boo
     if !parents.is_empty() { return reject_pattern(mut error, 4) }
     let text = out.into_str() ?? return .None
     let reference_bound = if alternatives && !right_context && bound <= 4096 { bound } else { 0 }
-    .Some(Lowered { text, groups, backrefs, lazy, right_context, reference_bound })
+    .Some(Lowered { text, groups, backrefs, lazy, right_context, left_context, reference_bound })
 }

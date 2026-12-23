@@ -238,6 +238,12 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
     let allow_fold = for step in script.steps {
         if !(dialect is .Bsd) && step.command is .Substitute(sub) && sub.reuse_insensitive { break true }
     } else { false }
+    // Empty REs can reuse any earlier match. If any step reads subgroups,
+    // retain the capture machine for every expression. Script-less callers
+    // (e.g. kernel tests) supply their substitution separately.
+    let need_groups = script.steps.is_empty() || (for step in script.steps {
+        if step.command is .Substitute(sub) && last_group(sub.replacement) != 0 { break true }
+    } else { false })
     let bsd = dialect is .Bsd || strict
     let gnu = dialect is .Gnu
     for expr in script.expressions {
@@ -284,6 +290,9 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
             matcher.programs.push(.Scalar(id, move pattern))
             continue
         }
+        // Keep the original count above for validation; skip only the
+        // extraction pass. Do not rewrite the expression or its precedence.
+        if !need_groups && !pattern.backrefs { pattern.groups = 0 }
         try {
             if allow_fold {
                 let folded = compile_machine(pattern, unicode, true, lines, mut matcher.engines)?
@@ -673,4 +682,17 @@ test "literal search preserves match offsets, empty RE reuse and capture validat
     assert substitute(mut matcher, sub, "éaba", mut out) == 1 && std.bytes.eq(out, "é[aba]")
     sub.replacement = std.bytes.of_str("\\1")
     assert substitute(mut matcher, sub, "aba", mut out) == -1
+}
+
+
+test "skip unused capture machines unless an empty RE can consume the offsets" {
+    let script = Script {
+        steps: [Step { command: .Substitute(Sub { regex: 1, replacement: std.bytes.of_str("X") }) }],
+        expressions: [Expression { source: "([a-z]+|[0-9]+)" }],
+    }
+    let .Some(span) = compile_regex(script, true, false) else { assert false; return }
+    assert span.groups[0] == 1 && span.engines.captures.is_empty()
+    script.steps.push(Step { command: .Substitute(Sub { regex: 0, replacement: std.bytes.of_str("\\1") }) })
+    let .Some(full) = compile_regex(script, true, false) else { assert false; return }
+    assert full.engines.captures.len() == 1
 }
