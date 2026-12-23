@@ -21,7 +21,13 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
     let hold = Space { data: std.bytes.Bytes.new() }
     let scratch = std.bytes.Bytes.new()
     let ranges: Vec<RangeState> = []
-    for _step in script.steps { ranges.push(RangeState {}) }
+    let has_range = for step in script.steps {
+        if !(step.second is .All) { break true }
+    } else { false }
+    if has_range {
+        ranges = std.Vec.with_capacity<RangeState>(script.steps.len())
+        for _step in script.steps { ranges.push(RangeState {}) }
+    }
     loop {
         before_read(script, input, mut out)?
         if !read_line(mut input, operands, mut pattern.data) { return }
@@ -41,9 +47,15 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 (opts.dialect is .Bsd && step.command is .Change(_))) {
                 flush_output(mut out)?
             }
-            let state = ranges[pc]
-            let selected = select_step(step, mut state, pattern, mut matcher, mut input, operands, opts.dialect)?
-            ranges[pc] = state
+            // Only two-address commands use range state. Do not copy a
+            // RangeState on every instruction, or touch it for plain steps.
+            let selected = if step.second is .All {
+                if step.first is .All { !step.invert } else {
+                    accepts(step.first, pattern, mut matcher, mut input, operands)? != step.invert
+                }
+            } else {
+                select_step(step, mut ranges[pc], pattern, mut matcher, mut input, operands, opts.dialect)?
+            }
             pc += 1; sequential = true
             if !selected {
                 if step.command is .Group(target) {
@@ -158,9 +170,10 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 .Change(text) => {
                     // Darwin emits c text at a range end or EOF, even for
                     // an inverted selection whose range didn't open here.
+                    let active = !(step.second is .All) && ranges[pc - 1].active
                     let emit_text = if opts.dialect is .Bsd && !(step.second is .All) {
-                        (!step.invert && !state.active) || is_last(mut input, operands)
-                    } else { !state.active || step.invert }
+                        (!step.invert && !active) || is_last(mut input, operands)
+                    } else { !active || step.invert }
                     if emit_text {
                         emit(mut out, text, true)
                     }
