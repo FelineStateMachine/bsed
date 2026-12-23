@@ -19,6 +19,10 @@ priv struct Input {
     current_path: str = ""
     buffer: std.bytes.Bytes
     at: u64 = 0
+    // Cached index of the next delimiter at or after `at`; invalidated
+    // whenever refill replaces the buffer or a delimiter is consumed.
+    delim_at: u64 = 0
+    delim_scanned: bool = false
     terminated: bool = false
     number: u64 = 0
     failed: bool = false
@@ -66,15 +70,18 @@ priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
     if input.resolve_failed { return false }
     input.buffer.clear()
     input.at = 0
+    input.delim_scanned = false
     let operands = if files.len() == 0 { 1 } else { files.len() }
     loop {
         if input.source is .Closed {
             if partial || input.next == operands { return false }
             input.next += 1
         }
-        let path = if files.len() == 0 { "-" } else { files[input.next - 1] }
         try {
             if input.source is .Closed {
+                // Only touch the operand name when opening or reporting,
+                // never on every buffered refill of an open file.
+                let path = if files.len() == 0 { "-" } else { files[input.next - 1] }
                 if path == "-" {
                     input.resolved = "-"
                     input.source = .Stdin
@@ -85,10 +92,12 @@ priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
                             return false
                         }
                         input.resolved = target
+                        let fd = std.sys.Fs.open_os(os_path(input.resolved, input.utf8), .Read)?
+                        input.source = .File(std.os.into_raw(move fd))
+                    } else {
+                        let fd = std.sys.Fs.open_os(os_path(path, input.utf8), .Read)?
+                        input.source = .File(std.os.into_raw(move fd))
                     }
-                    let name = if input.follow { input.resolved } else { path }
-                    let fd = std.sys.Fs.open_os(os_path(name, input.utf8), .Read)?
-                    input.source = .File(std.os.into_raw(move fd))
                 }
             }
             let count = if input.source is .File(raw) {
@@ -103,12 +112,25 @@ priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
             if count > 0 { return true }
         } catch {
             std.sys.IoError { kind, .. } => {
+                let path = if files.len() == 0 { "-" } else { files[input.next - 1] }
                 std.sys.Stdio.eprintln("bsed: ${os_path(path, input.utf8).display_safe()}: ${kind.message()}")
                 input.failed = true
             },
         }
         finish_operand(mut input)
     }
+}
+
+// Index of the next delimiter at or after `at`, or the buffer length.
+// before_read checks it and read_line consumes it from the same scan.
+@inline(always)
+priv fn next_delimiter(mut input: Input) -> u64 {
+    if !input.delim_scanned {
+        let bytes = input.buffer.view_of()
+        input.delim_at = std.bytes.find_byte(bytes, input.at, bytes.len(), input.delimiter)
+        input.delim_scanned = true
+    }
+    input.delim_at
 }
 
 priv fn is_last(mut input: Input, files: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace } {
@@ -120,15 +142,24 @@ priv fn read_line(mut input: Input, files: Vec<str>, mut data: std.bytes.Bytes) 
     data.clear()
     input.terminated = false
     while input.at < input.buffer.len() || refill(mut input, files, !data.is_empty()) {
+        let len = input.buffer.len()
+        let start = input.at
         let bytes = input.buffer.view_of()
-        let end = std.bytes.find_byte(bytes, input.at, bytes.len(), input.delimiter)
-        data.push_bytes(bytes[input.at..end])
-        input.at = end
-        if end < bytes.len() {
-            input.at += 1
+        // Reuse before_read's scan when it ran; otherwise scan once here and
+        // leave the cache invalid because this delimiter is being consumed.
+        let end = if input.delim_scanned {
+            input.delim_at
+        } else {
+            std.bytes.find_byte(bytes, start, len, input.delimiter)
+        }
+        data.push_bytes(bytes[start..end])
+        if end < len {
+            input.at = end + 1
             input.terminated = true
+            input.delim_scanned = false
             break
         }
+        input.at = len
     }
     if !input.terminated && data.is_empty() { return false }
     // A later $ probe can open the next file before F is executed.
@@ -172,6 +203,30 @@ test "read through missing operands and keep a long unterminated line" {
         assert read_line(mut input, files, mut data)
         assert input.failed && !input.terminated && input.number == 1
         assert data.len() == 200000 && is_last(mut input, files)
+    }
+}
+
+test "cached delimiter scan is invalidated across refills and lookahead" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
+        std.sys.write_text("a", "one\ntwo")?
+        std.sys.write_text("b", "three\nfour")?
+        let files: Vec<str> = ["a", "b"]
+        let input = new_input()
+        let data = std.bytes.Bytes.new()
+        assert read_line(mut input, files, mut data)
+        assert std.bytes.eq(data, "one") && input.terminated && !input.delim_scanned
+        assert next_delimiter(mut input) == input.buffer.len() && input.delim_scanned
+        assert !is_last(mut input, files)
+        assert read_line(mut input, files, mut data)
+        assert std.bytes.eq(data, "two") && !input.terminated && !input.delim_scanned
+        assert !is_last(mut input, files) && input.next == 2
+        let found = std.bytes.find_byte(input.buffer.view_of(), input.at, input.buffer.len(), input.delimiter)
+        assert next_delimiter(mut input) == found
+        assert read_line(mut input, files, mut data)
+        assert std.bytes.eq(data, "three") && input.terminated && !input.delim_scanned
+        assert read_line(mut input, files, mut data)
+        assert std.bytes.eq(data, "four") && !input.terminated
+        assert is_last(mut input, files) && !input.failed
     }
 }
 

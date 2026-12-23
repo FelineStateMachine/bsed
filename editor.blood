@@ -2,17 +2,19 @@ namespace bsed
 
 // Read only when a command actually needs more input. This also ensures that
 // queued r files are observed after prior w commands, and before the read.
-priv fn before_read(script: Script, input: Input, mut out: Output)
+priv fn before_read(script: Script, mut input: Input, mut out: Output)
     needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace } fails { std.sys.IoError } {
     if !out.queued.is_empty() { drain_queue(script, mut out)? }
     if out.data.is_empty() { return }
     // A buffered fragment is not a complete next record. Flush before
     // read_line can block on a refill, including on a half-written pipe.
-    let bytes = input.buffer.view_of()
-    if input.unbuffered || out.data.len() >= 65536 ||
-        std.bytes.find_byte(bytes, input.at, bytes.len(), input.delimiter) == bytes.len() {
+    // next_delimiter caches its scan for read_line to reuse.
+    if input.unbuffered || out.data.len() >= 65536 {
         flush_output(mut out)?
+        return
     }
+    let len = input.buffer.len()
+    if next_delimiter(mut input) == len { flush_output(mut out)? }
 }
 
 priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: Matcher, mut input: Input, mut files: Vec<Destination>, mut out: Output)
@@ -29,7 +31,7 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
         for _step in script.steps { ranges.push(RangeState {}) }
     }
     loop {
-        before_read(script, input, mut out)?
+        before_read(script, mut input, mut out)?
         if !read_line(mut input, operands, mut pattern.data) { return }
         pattern.terminated = input.terminated
         if opts.debug { debug_trace_cycle(opts, mut out, input, operands, pattern)? }
@@ -114,7 +116,7 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 },
                 .Next => {
                     if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
-                    before_read(script, input, mut out)?
+                    before_read(script, mut input, mut out)?
                     if !read_line(mut input, operands, mut pattern.data) {
                         if opts.debug { debug_trace_end(opts, mut out)? }; return
                     }
@@ -129,7 +131,7 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                             if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }; drain_queue(script, mut out)?; return
                         }
                     }
-                    before_read(script, input, mut out)?
+                    before_read(script, mut input, mut out)?
                     // POSIX N at EOF does not auto-print the old pattern space.
                     if !read_line(mut input, operands, mut scratch) {
                         if opts.debug { debug_trace_end(opts, mut out)? }; return
