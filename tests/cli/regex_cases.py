@@ -529,6 +529,18 @@ run('linear/promote', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'],
     near + b'abc:12 x:1', near + b'12=abc 1=x')
 run('linear/alt-promote', ['-E', r's/(a|z)a*b/[\1]/g'],
     b'a' * 30000 + b' zab', b'a' * 30000 + b' [z]')
+# Exhaust the budget after the first match, then reuse the expression
+# across records. Check both sides of the fallback, including the last byte.
+for mode in ('posix', 'gnu', 'bsd'):
+    run('linear/late-exhaustion', ['-E', r's/(a|z)a*b/[\1]/g'],
+        b'ab ' + near + b'zab ab', b'[a] ' + near + b'[z] [a]', mode=mode)
+    run('linear/alternating-encoding', ['-E', r's/(a|b)(.)[0-9]+/\2=\1/g'],
+        'ax1 by2\nax1 bé2\nax3 by4'.encode(), 'x=a y=b\nx=a é=b\nx=a y=b'.encode(),
+        mode=mode, locale='en_US.UTF-8')
+    run('linear/alternating-validity', ['-E', r's/(é|β)(.)/\2\1/g'],
+        b'\xff' + 'éxβy\néxβy\n'.encode() + b'\x80' + 'βyéx'.encode(),
+        b'\xff' + 'xéyβ\nxéyβ\n'.encode() + b'\x80' + 'yβxé'.encode(),
+        mode=mode, locale='en_US.UTF-8')
 run('linear/alt-dense', ['-E', r's/(a|absent)/x/g'], b'a' * 80000, b'x' * 80000)
 run('linear/scalar-dense', ['-E', r's/(a|b)(.)/\2/g'], b'ab' * 80000, b'b' * 80000,
     locale='C.UTF-8')

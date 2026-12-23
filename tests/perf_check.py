@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess as sp
 import tempfile
 
-from bench import CASES, ROOT, build, env, fixtures
+from bench import CASES, ROOT, TAIL, build, env, fixtures, tail_fixtures
 
 
 # Reuse the same operand names, script, capacities and filesystem for both
@@ -36,17 +36,21 @@ def main():
     args = ap.parse_args()
     rows = (65536, 131072)
     cases = [c for c in CASES if c[0] != 'startup']
+    cases.extend(c for c in TAIL if c[0].endswith('-burst') or c[0].startswith('mixed'))
     results = []
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         exe = build(args.observe or ROOT, folder / 'release')
         for count in rows:
             fixtures(folder, count)
+            tail_fixtures(folder, count)
             results.append([measure(exe, folder, c) for c in cases])
     print('Blood release heap allocations / bytes / buffer copies (65536 -> 131072 rows)')
     # Compiling the general matcher and capture machine costs more once
     # per process. Doubling the input must still leave all counters flat.
-    compile_limits = {'ere-branch': (416, 56), 'utf8-branch': (272, 16)}
+    compile_limits = {'ere-branch': (416, 56), 'utf8-branch': (272, 16),
+                      'scalar-burst': (272, 16), 'suffix-burst': (272, 28),
+                      'choice-burst': (320, 32), 'mixed': (272, 16), 'mixed-alt': (416, 56)}
     failed = []
     for case, small, large in zip(cases, *results):
         print(f'{case[0]:10s} {small} -> {large}')

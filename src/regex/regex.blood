@@ -19,10 +19,22 @@ priv fn last_group(replacement: [u8]) -> u64 {
 priv enum Program {
     Regular(Machine)
     Literal(Vec<u8>)
-    Simple(Bre, Lowered)
-    Alt(Alt, Lowered)
-    Scalar(u64, Lowered)
+    Bytes(BytePlan, u64)
+    Scalar(u64, u64)
     Bytecode(Bre, Option<Machine>)
+}
+
+priv enum BytePlan {
+    Simple(Bre)
+    Alt(Alt)
+}
+
+priv fn compile_byte_plan(source: [u8], extended: bool, counted: bool) -> Option<BytePlan> {
+    if compile_simple(source, extended) is .Some(simple) { return .Some(.Simple(move simple)) }
+    if extended && compile_alt(source) is .Some(alt) { return .Some(.Alt(move alt)) }
+    if counted && std.bytes.find_byte(source, 0, source.len(), '{') < source.len() &&
+        compile_bre(source, extended, true) is .Some(bre) { return .Some(.Simple(move bre)) }
+    .None
 }
 
 priv fn literal_pattern(source: [u8]) -> bool {
@@ -37,13 +49,54 @@ priv fn literal_pattern(source: [u8]) -> bool {
     true
 }
 
+// Keep a compiled fallback alongside its fast program. A single unusual
+// subject must not disable the fast path for the rest of the input.
+priv enum FallbackEngine {
+    Pending(Lowered)
+    Ready(Machine)
+}
+
+priv struct Fallback {
+    engine: FallbackEngine
+    unicode: bool
+    threshold: u64 = 0
+    remaining: u64 = 0
+}
+
+priv fn save_fallback(mut entries: Vec<Fallback>, move engine: FallbackEngine, unicode: bool) -> u64 {
+    let id = entries.len()
+    entries.push(Fallback { engine, unicode })
+    id
+}
+
+// Charge the cooldown only to subjects at least half as long as the
+// overrun. Easy short records still use the VM without forcing a new
+// expensive probe on every other record of an alternating stream.
+priv fn try_bytes(mut entry: Fallback, line: [u8]) -> bool {
+    if entry.remaining > 0 && line.len() >= entry.threshold {
+        entry.remaining -= 1
+        return false
+    }
+    !entry.unicode || std.bytes.is_ascii(line)
+}
+
+priv fn fallback_machine(mut engines: Engines, mut entry: Fallback) -> Option<Machine> {
+    if entry.engine is .Ready(re) { return .Some(re) }
+    let .Pending(pattern) = entry.engine else { return .None }
+    let re = compile_machine(pattern, entry.unicode, false, false, mut engines) ?? return .None
+    entry.engine = .Ready(re)
+    .Some(re)
+}
+
 // RE indices are shared by address and substitution instructions. Remember
 // the last one executed (including misses), not the last one in script order.
 priv struct Matcher {
     last: u64 = 0
     utf8: bool
     dialect: Dialect = .Posix
-    byte_line: bool = false
+    // A nonzero search offset always continues the same substitution.
+    fast_line: bool = false
+    fallbacks: Vec<Fallback> = []
     strict: bool = false
     nul_lines: Vec<bool> = []
     record_begin: u64 = 0
@@ -268,26 +321,18 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
         }
         let .Some(pattern) = lower_pattern(source, extended, unicode, bsd, gnu, lines, mut error) else { return .None }
         matcher.groups.push(pattern.groups)
-        if fast && !unicode && !pattern.backrefs {
-            if compile_simple(source, extended) is .Some(simple) {
-                matcher.programs.push(.Simple(move simple, move pattern))
-                continue
-            }
-            if extended && !pattern.lazy && compile_alt(source) is .Some(alt) {
-                matcher.programs.push(.Alt(move alt, move pattern))
-                continue
-            }
-            if gnu && std.bytes.find_byte(source, 0, source.len(), '{') < source.len() &&
-                compile_bre(source, extended, true) is .Some(counted) {
-                matcher.programs.push(.Simple(move counted, move pattern))
-                continue
-            }
+        if fast && !unicode && !pattern.backrefs && !pattern.lazy &&
+            compile_byte_plan(source, extended, gnu) is .Some(plan) {
+            let fb = save_fallback(mut matcher.fallbacks, .Pending(move pattern), false)
+            matcher.programs.push(.Bytes(move plan, fb))
+            continue
         }
         if fast && extended && unicode && !pattern.backrefs && pattern.groups > 0 &&
             compile_scalar(source) is .Some(scalar) && scalar.captures == pattern.groups {
             let id = matcher.scalars.len()
             matcher.scalars.push(move scalar)
-            matcher.programs.push(.Scalar(id, move pattern))
+            let fb = save_fallback(mut matcher.fallbacks, .Pending(move pattern), true)
+            matcher.programs.push(.Scalar(id, fb))
             continue
         }
         // Keep the original count above for validation; skip only the
@@ -308,7 +353,13 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
                 matcher.programs.push(.Bytecode(move bre, fallback))
             } else {
                 let machine = compile_machine(pattern, unicode, expr.insensitive, lines, mut matcher.engines)?
-                matcher.programs.push(.Regular(machine))
+                // On ASCII subjects byte and scalar offsets coincide. Keep
+                // full validation and the original machine for other records.
+                if fast && unicode && extended && pattern.groups > 0 && !pattern.backrefs && !pattern.lazy &&
+                    compile_byte_plan(source, true, false) is .Some(plan) {
+                    let fb = save_fallback(mut matcher.fallbacks, .Ready(machine), true)
+                    matcher.programs.push(.Bytes(move plan, fb))
+                } else { matcher.programs.push(.Regular(machine)) }
             }
         } catch {
             regex.Refused { why, .. } => {
@@ -333,12 +384,6 @@ priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Di
     .Some(move matcher)
 }
 
-// Promote once and retry at the same offset if the byte VM runs out of
-// work budget or a scalar program encounters a malformed UTF-8 record.
-priv fn promote(mut engines: Engines, pattern: Lowered, utf8: bool) -> Option<Machine> {
-    .Some(compile_machine(pattern, utf8, false, false, mut engines) ?? return .None)
-}
-
 priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
     if index != 0 { matcher.last = index }
     if matcher.last == 0 || matcher.last > matcher.programs.len() { return -1 }
@@ -353,29 +398,28 @@ priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: 
         pairs[0] = found
         pairs[1] = found + needle.len()
         return 1
-    } else if matcher.programs[id] is .Simple(bre, pattern) {
-        let status = exec_bre(bre, line, start, mut pairs, mut matcher.retries, true)
-        if status != -2 { return status }
-        let .Some(re) = promote(mut matcher.engines, pattern, false) else { return -2 }
-        matcher.programs[id] = .Regular(re)
-        re
-    } else if matcher.programs[id] is .Alt(alt, pattern) {
-        let status = exec_alt(alt, line, start, mut pairs, mut matcher.retries)
-        if status != -2 { return status }
-        let .Some(re) = promote(mut matcher.engines, pattern, false) else { return -2 }
-        matcher.programs[id] = .Regular(re)
-        re
-    } else if matcher.programs[id] is .Scalar(sid, pattern) {
-        // Nonzero starts continue a global substitution on the same record.
-        if start != 0 || std.bytes.is_valid_utf8(line) {
-            return exec_scalar(matcher.scalars[sid], line, start, mut pairs)
+    } else if matcher.programs[id] is .Bytes(plan, fb) {
+        if start == 0 { matcher.fast_line = try_bytes(mut matcher.fallbacks[fb], line) }
+        if matcher.fast_line {
+            let status = match plan {
+                .Simple(bre) => exec_bre(bre, line, start, mut pairs, mut matcher.retries, true),
+                .Alt(alt) => exec_alt(alt, line, start, mut pairs, mut matcher.retries),
+            }
+            if status != -2 { return status }
+            // Retry at the original offset. Stay linear for the remainder
+            // of the substitution, then recheck after a bounded cooldown.
+            matcher.fast_line = false
+            matcher.fallbacks[fb].threshold = line.len() / 2
+            matcher.fallbacks[fb].remaining = 256
         }
-        let .Some(re) = promote(mut matcher.engines, pattern, true) else { return -2 }
-        matcher.programs[id] = .Regular(re)
-        re
+        fallback_machine(mut matcher.engines, mut matcher.fallbacks[fb]) ?? return -2
+    } else if matcher.programs[id] is .Scalar(sid, fb) {
+        if start == 0 { matcher.fast_line = std.bytes.is_valid_utf8(line) }
+        if matcher.fast_line { return exec_scalar(matcher.scalars[sid], line, start, mut pairs) }
+        fallback_machine(mut matcher.engines, mut matcher.fallbacks[fb]) ?? return -2
     } else if matcher.programs[id] is .Bytecode(bre, fallback) {
-        if start == 0 { matcher.byte_line = fallback is .None || std.bytes.is_ascii(line) }
-        if matcher.byte_line { return exec_bre(bre, line, start, mut pairs, mut matcher.retries) }
+        if start == 0 { matcher.fast_line = fallback is .None || std.bytes.is_ascii(line) }
+        if matcher.fast_line { return exec_bre(bre, line, start, mut pairs, mut matcher.retries) }
         let .Some(scalar) = fallback else { return -1 }
         scalar
     } else {
@@ -695,4 +739,61 @@ test "skip unused capture machines unless an empty RE can consume the offsets" {
     script.steps.push(Step { command: .Substitute(Sub { regex: 0, replacement: std.bytes.of_str("\\1") }) })
     let .Some(full) = compile_regex(script, true, false) else { assert false; return }
     assert full.engines.captures.len() == 1
+}
+
+test "byte budget fallback recovers on short records and probes long ones again" {
+    let script = Script { steps: [], expressions: [
+        Expression { source: "([a-z]+)ing:" }, Expression { source: "(a|z)a*b" },
+    ] }
+    let .Some(matcher) = compile_regex(script, true, false) else { assert false; return }
+    let bad = std.bytes.Bytes.with_capacity(4104)
+    bad.resize(4096, 'a')
+    bad.push_str("ingx:")
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let suffix = Sub { regex: 1, replacement: std.bytes.of_str("<\\1>"), global: true }
+    assert substitute(mut matcher, suffix, bad, mut out) == 0
+    assert matcher.fallbacks[0].remaining > 0 && matcher.engines.regular.len() == 1
+    assert substitute(mut matcher, suffix, "reading: writing:", mut out) == 1
+    assert matcher.fast_line && std.bytes.eq(out, "<read> <writ>")
+    // Another expression has its own budget and fallback, even if the
+    // overrun comes after a successful match in a global substitution.
+    let choice = Sub { regex: 2, replacement: std.bytes.of_str("[\\1]"), global: true }
+    let late = std.bytes.Bytes.with_capacity(8192)
+    late.push_str("ab ")
+    late.push_bytes(bad)
+    late.push_str(" zab ab")
+    assert substitute(mut matcher, choice, late, mut out) == 1
+    assert std.bytes.starts_with(out, "[a] ") && std.bytes.ends_with(out, " [z] [a]")
+    assert !matcher.fast_line && matcher.engines.regular.len() == 2
+    assert matcher.fallbacks[1].remaining == 256
+    let easy: [u8; 4096] = ['0'; 4096]
+    let before = std.perf.heap_allocs()
+    for _ in 0..256 {
+        assert matches(mut matcher, 1, easy) == 0 && !matcher.fast_line
+        assert matches(mut matcher, 1, "reading:") == 1 && matcher.fast_line
+    }
+    assert matches(mut matcher, 1, easy) == 0 && matcher.fast_line
+    assert matches(mut matcher, 1, bad) == 0 && !matcher.fast_line
+    assert matcher.fallbacks[1].remaining == 256 && matcher.engines.regular.len() == 2
+    assert std.perf.heap_allocs() == before
+}
+
+test "UTF-8 captures select byte plans once per all-ASCII subject" {
+    let fields = Script { steps: [], expressions: [
+        Expression { source: "([^:]+):([0-9]+)" }, Expression { source: "(a|b)(.)[0-9]+" },
+    ] }
+    let .Some(m) = compile_regex(fields, true, true) else { assert false; return }
+    let out = std.bytes.Bytes.new()
+    let sub = Sub { regex: 1, replacement: std.bytes.of_str("\\2=\\1"), global: true }
+    assert substitute(mut m, sub, "abc:12", mut out) == 1
+    assert m.fast_line && std.bytes.eq(out, "12=abc")
+    assert substitute(mut m, sub, "café:42", mut out) == 1
+    assert !m.fast_line && std.bytes.eq(out, "42=café")
+    assert substitute(mut m, sub, "z:3", mut out) == 1
+    assert m.fast_line && std.bytes.eq(out, "3=z")
+    sub.regex = 2
+    assert substitute(mut m, sub, "ax1 bé2", mut out) == 1
+    assert !m.fast_line && std.bytes.eq(out, "x=a é=b")
+    assert substitute(mut m, sub, "ax1 by2", mut out) == 1
+    assert m.fast_line && std.bytes.eq(out, "x=a y=b")
 }

@@ -106,7 +106,7 @@ test "regex dispatch uses alt fast path and preserves captures in byte mode" {
         Expression { source: "(alpha|beta):([0-9]+)" },
     ] }
     let .Some(matcher) = compile_regex(script, true, false) else { assert false; return }
-    assert matcher.programs[0] is .Alt(_, _)
+    assert matcher.programs[0] is .Bytes(.Alt(_), _)
     let out = std.bytes.Bytes.new()
     let sub = Sub { regex: 1, replacement: std.bytes.of_str("\\2=\\1"), global: true }
     assert substitute(mut matcher, sub, "alpha : beta:123 alpha:42", mut out) == 1

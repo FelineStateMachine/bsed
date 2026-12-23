@@ -152,6 +152,15 @@ test "scalar UTF-8 fast path declines unsupported syntax and invalid bytes fall 
     expected.push_str("X")
     expected.push_byte(128)
     assert std.bytes.eq(out, expected)
+    assert !matcher.fast_line && matcher.engines.regular.len() == 1
+    let before = std.perf.heap_allocs()
+    for _ in 0..32 {
+        assert substitute(mut matcher, sub, "éaβb", mut out) == 1
+        assert matcher.fast_line && std.bytes.eq(out, "XX")
+        assert substitute(mut matcher, sub, bad, mut out) == 1
+        assert !matcher.fast_line && std.bytes.eq(out, expected)
+    }
+    assert matcher.engines.regular.len() == 1 && std.perf.heap_allocs() == before
 }
 
 test "scalar UTF-8 search stays allocation-free after warmup" {
