@@ -30,6 +30,7 @@ priv struct Expression {
 priv struct Sub {
     regex: u64
     replacement: Vec<u8>
+    literal_rhs: bool = false
     rhs: u64 = 0 // Start of the replacement in the original script.
     reuse_insensitive: bool = false
     occurrence: u64 = 1

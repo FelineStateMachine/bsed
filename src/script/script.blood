@@ -137,7 +137,10 @@ priv fn substitution(text: str, mut at: u64, mut expressions: Vec<Expression>, u
     if dialect is .Gnu {
         replacement = normalize_gnu(replacement, .Replacement, at)?
     }
-    let sub = Sub { regex: 0, replacement, rhs }
+    let literal_rhs = for byte in replacement {
+        if byte == '&' || byte == '\\' { break false }
+    } else { true }
+    let sub = Sub { regex: 0, replacement, rhs, literal_rhs }
     let insensitive = false
     let multiline = false
     loop {

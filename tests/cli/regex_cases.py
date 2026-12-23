@@ -526,6 +526,13 @@ near = b'a' * 30000 + b':x\n'
 run('linear/promote', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'],
     near + b'abc:12 x:1', near + b'12=abc 1=x')
 run('linear/dot-miss', ['-E', 's/a.*[0-9]/X/'], near, near)
+# The literal loop must set the last RE even on a miss. Escaped and
+# numbered replacements still use the full expansion and counting rules.
+run('literal/miss-then-reuse', ['s/ab/q/;s/zz/x/g;s//bad/'], b'abab', b'qab')
+run('literal/hit-then-reuse', ['s/a/xx/;s//y/g'], b'aaa', b'xxyy')
+run('literal/nonoverlap-empty-rhs', ['s/aa//g'], b'aaaaa\naaaa', b'a\n')
+run('literal/escaped-rhs', [r's/ab/\&-&/g'], b'abab', b'&-ab&-ab')
+run('literal/numbered-global', ['s/aa/x/2g'], b'aaaaaaa', b'aaxxa', mode='gnu')
 run('ere/one-digit-backreference', ['-E', r's/(a|b)\10/X/g'], b'aa0 bb0', b'X X')
 run('ere/literal-opening-brace', ['-E', 's/a{z}/X/'], b'a{z}', b'X')
 run('ere/reluctant-repeat', ['-E', 's/a+?/X/g'], b'aaa', b'XXX')

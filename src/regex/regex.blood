@@ -437,10 +437,32 @@ priv fn expand_replacement(matcher: Matcher, replacement: [u8], line: [u8], pair
     }
 }
 
+// A nonempty literal has no captures or empty matches. Search from the
+// end of each hit, leaving the original record untouched on a miss.
+priv fn replace_literal(needle: [u8], sub: Sub, line: [u8], mut out: std.bytes.Bytes) -> i32 {
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(line, from, line.len(), needle)
+        if at == line.len() { break }
+        out.push_bytes(line[from..at])
+        out.push_bytes(sub.replacement)
+        from = at + needle.len()
+        if !sub.global || from == line.len() { break }
+    }
+    if from == 0 { return 0 }
+    out.push_bytes(line[from..])
+    1
+}
+
 priv fn substitute(mut matcher: Matcher, sub: Sub, line: [u8], mut out: std.bytes.Bytes) -> i32 {
     out.clear()
+    if sub.literal_rhs && sub.occurrence == 1 && sub.regex != 0 && sub.regex <= matcher.programs.len() &&
+        matcher.programs[sub.regex - 1] is .Literal(needle) {
+        matcher.last = sub.regex
+        return replace_literal(needle, sub, line, mut out)
+    }
     let pairs: [u64; 20] = [0; 20]
-    let slots = 2 * (1 + last_group(sub.replacement))
+    let slots = if sub.literal_rhs { 2 } else { 2 * (1 + last_group(sub.replacement)) }
     if matcher.strict {
         // GNU --posix expands a nonexistent group to the empty string.
         let id = if sub.regex == 0 { matcher.last } else { sub.regex }
@@ -463,7 +485,8 @@ priv fn substitute(mut matcher: Matcher, sub: Sub, line: [u8], mut out: std.byte
             occurrence += 1
             if occurrence >= sub.occurrence {
                 out.push_bytes(line[copied..begin])
-                expand_replacement(matcher, sub.replacement, line, pairs, mut out)
+                if sub.literal_rhs { out.push_bytes(sub.replacement) }
+                else { expand_replacement(matcher, sub.replacement, line, pairs, mut out) }
                 copied = end
                 changed = true
                 if !sub.global { break }
