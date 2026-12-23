@@ -21,6 +21,7 @@ priv enum Address {
 // Regular expressions are indexed from one; zero reuses the last RE executed.
 priv struct Expression {
     source: str
+    at: u64 = 0
     insensitive: bool = false
     multiline: bool = false
 }
@@ -30,8 +31,11 @@ priv struct Sub {
     replacement: Vec<u8>
     reuse_insensitive: bool = false
     occurrence: u64 = 1
+    numbered: bool = false
     global: bool = false
     print: bool = false
+    evaluate: bool = false
+    print_after: bool = false
     write: str = ""
 }
 
@@ -42,6 +46,7 @@ priv enum Command {
     QuietQuit(u8)
     Clear
     FileName
+    Evaluate(Option<Vec<u8>>)
     Hold
     HoldAppend
     Get
@@ -76,6 +81,8 @@ priv struct Step {
     second: Address = .All
     invert: bool = false
     command: Command
+    at: u64 = 0
+    label: str = ""
 }
 
 priv struct Script {

@@ -33,4 +33,18 @@ check 'é😀a\n' '😀aé\n' 'y/é😀a/😀aé/'
 check 'é😀a\n' 'É😀a\n' 's🥚é🥚É🥚'
 check 'é😀a\n' '_é_😀_a_\n' 's/z*/_/g'
 check 'éa\n' 'éa$\n' -n l
+# GNU mode treats malformed input as raw bytes between valid characters.
+export BSED_MODE=gnu
+check 'a\0320b\n' 'X\0320X\n' 's/./X/g'
+check 'a\0320b\n' '[a]\0320[b]\n' 's/.*/[&]/g'
+printf 's/\316/X/' >"$tmp/script"
+check 'a\0316b\n' 'aXb\n' -f "$tmp/script"
+printf 'y/\316é/a\246/' >"$tmp/script"
+check '\0316é\n' 'a\0246\n' -f "$tmp/script"
+printf 's\246a\246b\246' >"$tmp/script"
+check 'a' 'b' -f "$tmp/script"
+printf 's\316a\316b\316' >"$tmp/script"
+if "$editor" -f "$tmp/script" </dev/null >"$tmp/got" 2>"$tmp/err"; then exit 1; fi
+grep -q 'delimiter character is not a single-byte character' "$tmp/err"
+count=$((count + 1))
 printf 'utf8: %d/%d passed (%s)\n' "$count" "$count" "$editor"

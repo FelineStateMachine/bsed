@@ -13,7 +13,7 @@ priv struct RangeState {
 }
 
 priv fn accepts(address: Address, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>) -> bool
-    needs { Rx, std.sys.Fs, std.sys.Stdio } fails { RegexError } {
+    needs { Rx, std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } fails { RegexError } {
     match address {
         .All => true,
         .Number(n) => n == input.number,
@@ -30,7 +30,7 @@ priv fn accepts(address: Address, pattern: Space, mut matcher: Matcher, mut inpu
 }
 
 priv fn in_range(step: Step, mut state: RangeState, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>, dialect: Dialect) -> bool
-    needs { Rx, std.sys.Fs, std.sys.Stdio } fails { RegexError } {
+    needs { Rx, std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } fails { RegexError } {
     let line = input.number
     // D or a branch may revisit a deferred $ on the same input line.
     // Advancing to a new line already proves the previous one wasn't last.
@@ -63,8 +63,19 @@ priv fn in_range(step: Step, mut state: RangeState, pattern: Space, mut matcher:
                 let distance = if step.second is .Multiple(_) && n != 0 { n - line % n } else { n }
                 state.end_line = line + std.num.min(distance, std.u64.MAX - line)
             }
-            // Unlike an absolute end, the first visit at or past it counts.
-            state.active = line < state.end_line
+            if dialect is .Bsd && step.second is .Plus(_) {
+                // Darwin closes a relative range only on the next line past
+                // its computed end. This keeps c from emitting at the end line
+                // and skips a line reached after N/n consumed the end line.
+                if !opening && line > state.end_line {
+                    state.active = false
+                    return false
+                }
+                if opening { state.active = n != 0 }
+            } else {
+                // Unlike an absolute end, the first visit at or past it counts.
+                state.active = line < state.end_line
+            }
         },
         .Regex(_) if opening => state.active = true,
         // Only c needs to resolve $ before executing on this visit.
@@ -78,7 +89,7 @@ priv fn in_range(step: Step, mut state: RangeState, pattern: Space, mut matcher:
 }
 
 priv fn select_step(step: Step, mut state: RangeState, pattern: Space, mut matcher: Matcher, mut input: Input, files: Vec<str>, dialect: Dialect) -> bool
-    needs { Rx, std.sys.Fs, std.sys.Stdio } fails { RegexError } {
+    needs { Rx, std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } fails { RegexError } {
     let selected = if step.second is .All {
         accepts(step.first, pattern, mut matcher, mut input, files)?
     } else {
@@ -88,7 +99,7 @@ priv fn select_step(step: Step, mut state: RangeState, pattern: Space, mut match
 }
 
 test "GNU numeric ranges catch up on a skipped start only once" {
-    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         let input = new_input()
         let pattern = Space { data: std.bytes.Bytes.new() }
         let matcher = Matcher { programs: [], utf8: true }
@@ -110,7 +121,7 @@ test "GNU numeric ranges catch up on a skipped start only once" {
 }
 
 test "zero start tests the end regex immediately, a skipped start defers it" {
-    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         let script = Script { steps: [], expressions: [Expression { source: "a" }] }
         let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
         defer free_regex()
@@ -135,7 +146,7 @@ test "zero start tests the end regex immediately, a skipped start defers it" {
 }
 
 test "stepped ranges rearm and relative ends include the first visit past the limit" {
-    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         let input = new_input()
         let pattern = Space { data: std.bytes.Bytes.new() }
         let matcher = Matcher { programs: [], utf8: true }
@@ -164,7 +175,7 @@ test "stepped ranges rearm and relative ends include the first visit past the li
 }
 
 test "GNU defers a dollar end until a same-line revisit needs it" {
-    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         let input = new_input()
         let pattern = Space { data: std.bytes.Bytes.new() }
         let matcher = Matcher { programs: [], utf8: true }

@@ -1,9 +1,38 @@
 namespace bsed
 
 priv extern service InPlace {
+    fn resolve(path: [u8], mut out: [u8]) -> i32 fails { std.os.Errno } = "bsed_inplace_resolve"
     fn start(path: [u8], backup: [u8]) -> i32 fails { std.os.Errno } = "bsed_inplace_start"
+    fn stage() -> i32 = "bsed_inplace_stage"
     fn take_input() -> i32 = "bsed_inplace_take_input"
     fn finish(commit: bool) -> i32 fails { std.os.Errno } = "bsed_inplace_finish"
+}
+
+// Return the final symlink target as internal path text, preserving raw
+// single-byte names. Do not reinterpret malformed UTF-8 as another filename.
+priv fn resolve_path(path: str, utf8: bool) -> Option<str> needs { std.sys.Stdio, std.os.Libc, InPlace } {
+    let raw = os_path(path, utf8)
+    let out = std.bytes.Bytes.zeroed(4096)
+    let n = try { InPlace.resolve(raw.view_of(), mut out.slice_mut(0, 4096))? } catch {
+        err => {
+            if err.message() == "Too many levels of symbolic links" {
+                std.sys.Stdio.eprintln("sed: couldn't follow symlink ${raw.display_safe()}: ${err.message()}")
+            } else {
+                std.sys.Stdio.eprintln("sed: couldn't readlink ${raw.display_safe()}: ${err.message()}")
+            }
+            return .None
+        },
+    }
+    if n < 0 { return .None }
+    let bytes = out.view_of()
+    let target = bytes[..n.to_u64()]
+    if !utf8 { return .Some(encode_bytes(target)) }
+    try { .Some(std.bytes.to_str(target)?) } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("sed: symlink target is not valid UTF-8")
+            .None
+        },
+    }
 }
 
 // GNU templates interpolate the whole operand, including directory components.
@@ -34,9 +63,22 @@ priv fn start_inplace(path: str, suffix: str, utf8: bool, gnu: bool) -> i32
         std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: backup name too long")
         return -1
     }
-    try { InPlace.start(name.view_of(), backup)? } catch {
+    try { InPlace.start(name.view_of(), backup.view_of())? } catch {
         err => {
-            std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: cannot edit in place: ${err.message()}")
+            let stage = InPlace.stage()
+            let backup_path = std.path.OsPath.from_bytes(backup.view_of())
+            if !gnu {
+                std.sys.Stdio.eprintln("bsed: ${name.display_safe()}: cannot edit in place: ${err.message()}")
+            } else if stage == 3 {
+                std.sys.Stdio.eprintln("sed: couldn't edit ${name.display_safe()}: not a regular file")
+            } else if stage == 5 {
+                std.sys.Stdio.eprintln("sed: cannot rename ${name.display_safe()} to ${backup_path.display_safe()}: ${err.message()}")
+            } else if stage == 6 {
+                std.sys.Stdio.eprintln("sed: couldn't open temporary file: ${err.message()}")
+            } else {
+                std.sys.Stdio.eprintln("sed: can't read ${name.display_safe()}: ${err.message()}")
+                return -2
+            }
             -1
         },
     }

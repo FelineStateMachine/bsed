@@ -1,5 +1,12 @@
 namespace bsed
 
+priv struct ScriptSource {
+    start: u64
+    end: u64
+    expression: u64
+    file: str
+}
+
 priv struct Options {
     quiet: bool
     extended: bool
@@ -15,6 +22,13 @@ priv struct Options {
     width: u64 = 70
     posix_env: bool = false
     lazy: bool = false
+    follow: bool = false
+    sandbox: bool = false
+    debug: bool = false
+    gnu_cli: bool = false
+    raw_script: bool = false
+    info_status: u8 = 0
+    sources: Vec<ScriptSource> = []
 }
 
 priv fn append_script_file(path: std.path.OsPath, mut script: std.bytes.Bytes)
@@ -50,13 +64,18 @@ priv fn add_script_file(value: str, utf8: bool, mut script: std.bytes.Bytes) -> 
 priv fn cli_options(utf8: bool) -> Option<Options> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let mode = std.sys.Env.var("BSED_MODE")
     let args = if utf8 { std.os.args() } else { encoded_args(std.os.args_bytes()) }
-    let .Some(opts) = parse_options(args, utf8, mode) else { return .None }
+    let posix_env = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
+    let .Some(opts) = parse_options_env(args, utf8, mode, posix_env) else { return .None }
     if opts.dialect is .Gnu {
-        opts.posix_env = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
+        opts.posix_env = posix_env
         if opts.width == std.u64.MAX {
             let columns = gnu_width(std.sys.Env.var("COLS") ?? "")
             opts.width = if columns > 1 { columns - 1 } else { 70 }
         }
+    } else if opts.dialect is .Bsd {
+        let columns = std.sys.Env.var("COLUMNS") ?? ""
+        let width = gnu_width(columns)
+        opts.width = if columns.is_empty() { 60 } else if width > 2147483647 { 0 } else { width }
     }
     .Some(opts)
 }
@@ -69,6 +88,10 @@ priv fn encoded_args(raw: Vec<std.bytes.Bytes>) -> Vec<str> {
 
 priv fn options(args: Vec<str>) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
     parse_options(args, true, .None)
+}
+
+priv fn parse_options(args: Vec<str>, utf8: bool, mode: Option<str>) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
+    parse_options_env(args, utf8, mode, false)
 }
 
 priv fn byte_options(raw: Vec<std.bytes.Bytes>) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
@@ -94,6 +117,9 @@ priv fn gnu_flag(name: str) -> u8 {
     if name == "--line-length" { return 'l' }
     if name == "--null-data" || name == "--zero-terminated" { return 'z' }
     if name == "--binary" { return 'b' }
+    if name == "--follow-symlinks" { return 'F' }
+    if name == "--sandbox" { return 'S' }
+    if name == "--debug" { return 'D' }
     0
 }
 
@@ -111,11 +137,35 @@ priv fn gnu_width(value: str) -> u64 {
     std.num.parse_u64(value[start..at]) ?? 0
 }
 
+priv fn gnu_usage_text() -> str {
+    let text = ""
+    text.push("Usage: bsed [OPTION]... SCRIPT [FILE...]\n")
+    text.push("       bsed [OPTION]... (-e SCRIPT | -f FILE)... [FILE...]\n")
+    text.push("Stream editor for filtering and transforming text (bsed, not GNU sed).\n\n")
+    text.push("  -n, --quiet, --silent     suppress automatic printing\n")
+    text.push("  -e, --expression=SCRIPT   add commands to the script\n")
+    text.push("  -f, --file=FILE           read more commands from FILE\n")
+    text.push("  -E, -r, --regexp-extended use extended regular expressions\n")
+    text.push("  -s, --separate            reset line numbers and ranges per file\n")
+    text.push("  -i[SUFFIX], --in-place[=SUFFIX]  replace files; optionally keep backups\n")
+    text.push("      --follow-symlinks     resolve input symlinks, including with -i\n")
+    text.push("  -z, --null-data           use NUL record separators\n")
+    text.push("  -u, --unbuffered          minimize input and output buffering\n")
+    text.push("  -b, --binary              binary I/O (already the Unix default)\n")
+    text.push("  -l N, --line-length=N     set wrap width for l (0 disables wrapping)\n")
+    text.push("      --sandbox             reject e, r and w commands and variants\n")
+    text.push("      --posix               disable GNU script extensions\n")
+    text.push("      --debug               trace program execution\n")
+    text.push("      --help, --version     show this help or the bsed version\n\n")
+    text.push("GNU mode can execute shell commands with e or s///e. Use trusted scripts.\n")
+    text
+}
+
 priv fn gnu_info(version: bool) -> Option<Options> needs { std.sys.Stdio } {
     let text = if version {
         "bsed 0.1.0 (GNU compatibility mode)\n"
     } else {
-        "usage: bsed --mode=gnu [-nErsuzb] [-l WIDTH] [-i[SUFFIX]] SCRIPT [FILE...]\n       use -e SCRIPT or -f SCRIPT_FILE (repeatable) instead of SCRIPT\n       -i edits files in place; -s separates files; -z uses NUL records\n       BSED_MODE or leading --mode=posix|gnu|bsd selects the dialect\n"
+        gnu_usage_text()
     }
     try { std.sys.Stdio.write_out(text)? } catch {
         std.sys.IoError { .. } => {
@@ -123,10 +173,10 @@ priv fn gnu_info(version: bool) -> Option<Options> needs { std.sys.Stdio } {
             return .None
         },
     }
-    .Some(Options { quiet: false, extended: false, script: "", files: [], dialect: .Gnu, info: true })
+    .Some(Options { quiet: false, extended: false, script: "", files: [], dialect: .Gnu, info: true, gnu_cli: true })
 }
 
-priv fn parse_options(args: Vec<str>, utf8: bool, mode: Option<str>) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
+priv fn parse_options_env(args: Vec<str>, utf8: bool, mode: Option<str>, posix_env: bool) -> Option<Options> needs { std.sys.Stdio, std.sys.Fs } {
     let i: u64 = 0
     let selected = if !args.is_empty() && args[0].starts_with("--mode=") {
         i = 1
@@ -138,15 +188,19 @@ priv fn parse_options(args: Vec<str>, utf8: bool, mode: Option<str>) -> Option<O
     let gnu = dialect is .Gnu
     let bsd = dialect is .Bsd
     let opts = Options { quiet: false, extended: false, script: "", files: [], dialect }
+    if gnu { opts.gnu_cli = true }
     let script = std.bytes.Bytes.new()
+    let sources: Vec<ScriptSource> = []
+    let expr_count: u64 = 0
     if gnu { opts.width = std.u64.MAX }
     let has_script = false
     let after_e = false
     while i < args.len() {
         let arg = args[i]
         if arg.len() < 2 || arg.byte(0) != '-' {
-            if !gnu { break }
-            // GNU getopt permutes options ahead of all operands until --.
+            if !gnu || posix_env { break }
+            // GNU getopt permutes options ahead of all operands until --,
+            // unless POSIXLY_CORRECT requests the POSIX stop-at-operand rule.
             opts.files.push(arg.clone())
             i += 1
             continue
@@ -176,6 +230,9 @@ priv fn parse_options(args: Vec<str>, utf8: bool, mode: Option<str>) -> Option<O
             if flag == 'E' || ((gnu || bsd) && flag == 'r') { opts.extended = true; continue }
             if ((gnu || bsd) && flag == 'u') || (bsd && flag == 'l') { opts.unbuffered = true; continue }
             if bsd && flag == 'a' { opts.lazy = true; continue }
+            if long && flag == 'F' { opts.follow = true; continue }
+            if long && flag == 'S' { opts.sandbox = true; continue }
+            if long && flag == 'D' { opts.debug = true; continue }
             if gnu && flag == 's' { opts.separate = true; continue }
             if gnu && flag == 'z' { opts.zero = true; continue }
             if gnu && flag == 'b' { continue } // Unix I/O is already binary.
@@ -212,11 +269,15 @@ priv fn parse_options(args: Vec<str>, utf8: bool, mode: Option<str>) -> Option<O
             }
             let start = script.len()
             after_e = flag == 'e'
+            let file_name = if after_e { "" } else { value.clone() }
             if after_e {
+                expr_count += 1
                 script.push_str(value)
             } else {
                 if !add_script_file(value, utf8, mut script) { return .None }
             }
+            let end = script.len()
+            sources.push(ScriptSource { start, end, expression: if after_e { expr_count } else { 0 }, file: file_name })
             // GNU checks only the first source, BSD the start of each.
             // POSIX checks the complete, concatenated script below.
             if (bsd || (gnu && !has_script)) && script.len() >= start + 2 &&
@@ -233,24 +294,86 @@ priv fn parse_options(args: Vec<str>, utf8: bool, mode: Option<str>) -> Option<O
     }
     if !has_script {
         if opts.files.is_empty() {
-            std.sys.Stdio.eprintln("usage: bsed [-En] SCRIPT [FILE...] | bsed [-En] (-e SCRIPT | -f SCRIPT_FILE)... [FILE...]")
+            if gnu {
+                let usage = gnu_usage_text()
+                let body = usage[..usage.len() - 1].clone()
+                std.sys.Stdio.eprintln(body)
+            } else {
+                std.sys.Stdio.eprintln("usage: bsed [-En] SCRIPT [FILE...] | bsed [-En] (-e SCRIPT | -f SCRIPT_FILE)... [FILE...]")
+            }
             return .None
         }
-        script.push_str(opts.files.remove(0) ?? "")
+        let implicit = opts.files.remove(0) ?? ""
+        let start = script.len()
+        expr_count += 1
+        script.push_str(implicit)
+        let end = script.len()
+        sources.push(ScriptSource { start, end, expression: expr_count, file: "" })
     }
     if opts.inplace && opts.files.is_empty() {
+        if gnu {
+            std.sys.Stdio.eprintln("sed: no input files")
+            opts.info = true
+            opts.info_status = 4
+            return .Some(opts)
+        }
         std.sys.Stdio.eprintln("bsed: -i requires at least one input file")
         return .None
     }
-    let text = try { std.bytes.Bytes.into_str(move script)? } catch {
+    let text = try { std.bytes.to_str(script)? } catch {
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("bsed: script is not valid UTF-8")
-            return .None
+            if !(opts.dialect is .Gnu) {
+                std.sys.Stdio.eprintln("bsed: script is not valid UTF-8")
+                return .None
+            }
+            // Keep malformed script bytes losslessly, without changing the
+            // locale used to read data, match valid regexes or open paths.
+            opts.raw_script = true
+            let encoded = ""
+            let pos: u64 = 0
+            for unit in mut sources {
+                while pos < unit.start { encoded.push("\n"); pos += 1 }
+                unit.start = encoded.len()
+                encoded.push(encode_bytes(script.view_range(pos, unit.end)))
+                pos = unit.end
+                unit.end = encoded.len()
+            }
+            encoded
         },
     }
     if (!has_script || dialect is .Posix) && text.starts_with("#n") { opts.quiet = true }
     opts.script = text
+    opts.sources = sources
     .Some(opts)
+}
+
+// GNU diagnostic location for a raw parser byte offset in the combined script.
+priv fn script_location(opts: Options, at: u64) -> str {
+    if opts.sources.is_empty() {
+        return "sed: -e expression #1, char $at: "
+    }
+    let source = ScriptSource { start: 0, end: 0, expression: 1, file: "" }
+    for candidate in opts.sources {
+        if at >= candidate.start {
+            source.start = candidate.start
+            source.end = candidate.end
+            source.expression = candidate.expression
+            source.file = candidate.file.clone()
+        }
+    }
+    let relative = if at > source.start { at - source.start } else { 0 }
+    if source.expression > 0 {
+        let capped = if relative > source.end - source.start { source.end - source.start } else { relative }
+        return "sed: -e expression #${source.expression}, char ${capped}: "
+    }
+    let end = if at < source.end { at } else { source.end }
+    let line: u64 = 1
+    let pos = source.start
+    while pos < end {
+        if opts.script.byte(pos) == '\n' { line += 1 }
+        pos += 1
+    }
+    return "sed: file ${source.file} line ${line}: "
 }
 
 test "options stop at the first operand or double dash" {
@@ -361,8 +484,10 @@ test "GNU options permute without consuming operands as optional suffixes" {
         assert c.suffix == "*.bak" && c.script == "" && c.files[0] == "input"
         let .Some(d) = options(["--mode=gnu", "--in-place", "p", "input"]) else { assert false; return }
         assert d.inplace && d.suffix == "" && d.script == "p"
-        assert options(["--mode=gnu", "-i", "p"]) is .None
-        assert options(["--mode=gnu", "--in-place", "-ep"]) is .None
+        let .Some(e) = options(["--mode=gnu", "-i", "p"]) else { assert false; return }
+        assert e.info && e.info_status == 4 && e.gnu_cli
+        let .Some(f) = options(["--mode=gnu", "--in-place", "-ep"]) else { assert false; return }
+        assert f.info && f.info_status == 4
     }
 }
 
@@ -406,6 +531,90 @@ test "GNU informational options identify bsed and need no script" {
         let .Some(a) = options(["--mode=gnu", "--version"]) else { assert false; return }
         assert a.info && std.sys.Stdio.Capture.stdout_text()?.starts_with("bsed ")
         let .Some(b) = options(["--mode=gnu", "--help"]) else { assert false; return }
-        assert b.info && std.sys.Stdio.Capture.stdout_text()?.contains("usage: bsed")
+        assert b.info && std.sys.Stdio.Capture.stdout_text()?.contains("Usage: bsed")
+    }
+}
+
+
+test "GNU follow-symlinks and sandbox are long-only flags" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let .Some(a) = options(["--mode=gnu", "--follow-symlinks", "--sandbox", "p"]) else { assert false; return }
+        assert a.follow && a.sandbox && a.script == "p"
+        let .Some(b) = options(["--mode=gnu", "-n", "--sandbox", "-e", "p", "--follow-symlinks"]) else { assert false; return }
+        assert b.follow && b.sandbox && b.quiet && b.script == "p"
+        let .Some(c) = options(["--mode=gnu", "p", "input"]) else { assert false; return }
+        assert !c.follow && !c.sandbox
+        assert options(["--mode=gnu", "-F", "p"]) is .None
+        assert options(["--mode=gnu", "-S", "p"]) is .None
+        assert options(["--mode=gnu", "--sandbox=x", "p"]) is .None
+        assert options(["--mode=gnu", "--follow-symlinks=x", "p"]) is .None
+        let .Some(d) = options(["--mode=gnu", "--debug", "p"]) else { assert false; return }
+        assert d.debug && d.gnu_cli
+        assert options(["--mode=gnu", "-D", "p"]) is .None
+        assert options(["--mode=gnu", "--debug=x", "p"]) is .None
+        let .Some(e) = options(["--mode=gnu", "--posix", "p"]) else { assert false; return }
+        assert e.dialect is .Posix && e.gnu_cli
+        let .Some(f) = options(["--mode=bsd", "p"]) else { assert false; return }
+        assert !f.gnu_cli
+    }
+}
+
+test "POSIXLY_CORRECT stops GNU option permutation at the first operand" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let .Some(a) = parse_options_env(["--mode=gnu", "input", "-n"], true, .None, true) else { assert false; return }
+        assert !a.quiet && a.script == "input" && a.files.len() == 1 && a.files[0] == "-n"
+        let .Some(b) = parse_options_env(["--mode=gnu", "-e", "p", "input", "-n"], true, .None, true) else { assert false; return }
+        assert !b.quiet && b.script == "p" && b.files.len() == 2 && b.files[0] == "input" && b.files[1] == "-n"
+        let .Some(c) = parse_options_env(["--mode=gnu", "input", "-n"], true, .None, false) else { assert false; return }
+        assert c.quiet && c.script == "input" && c.files.is_empty()
+        let .Some(d) = parse_options_env(["--mode=gnu", "--", "input", "-n"], true, .None, true) else { assert false; return }
+        assert !d.quiet && d.script == "input" && d.files.len() == 1 && d.files[0] == "-n"
+    }
+}
+
+test "script_location maps GNU -e and implicit expression offsets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let .Some(a) = options(["--mode=gnu", "-e", "s/./x/pp"]) else { assert false; return }
+        assert script_location(a, 8) == "sed: -e expression #1, char 8: "
+        let .Some(b) = options(["--mode=gnu", "-e", "p", "-e", "1!!d"]) else { assert false; return }
+        assert b.script == "p\n1!!d"
+        let offset = 2 + 3
+        assert script_location(b, offset) == "sed: -e expression #2, char 3: "
+        let .Some(c) = options(["--mode=gnu", "1!!d"]) else { assert false; return }
+        assert script_location(c, 3) == "sed: -e expression #1, char 3: "
+        let .Some(d) = options(["--mode=gnu", "-e", "p", "-e", "~1d"]) else { assert false; return }
+        assert script_location(d, 2 + 1) == "sed: -e expression #2, char 1: "
+    }
+}
+
+test "script_location maps GNU script files to 1-based lines" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("prog", "s/a/b/\n1!!d\n")?
+        let .Some(a) = options(["--mode=gnu", "-f", "prog"]) else { assert false; return }
+        let newline = a.script.find("\n") ?? 0
+        let at = newline + 1 + 3
+        assert script_location(a, at) == "sed: file prog line 2: "
+        assert script_location(a, 2) == "sed: file prog line 1: "
+        let .Some(b) = options(["--mode=gnu", "-e", "p", "-f", "prog"]) else { assert false; return }
+        assert script_location(b, 2) == "sed: file prog line 1: "
+        assert script_location(b, 2 + newline + 1 + 3) == "sed: file prog line 2: "
+        std.sys.write_text("other", "1!!d")?
+        let .Some(c) = options(["--mode=gnu", "-f", "prog", "-f", "other"]) else { assert false; return }
+        let start = c.script.len() - 4
+        assert script_location(c, start + 3) == "sed: file other line 1: "
+    }
+}
+
+test "GNU --help matches missing-script usage" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let .Some(a) = options(["--mode=gnu", "--help"]) else { assert false; return }
+        assert a.info
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.starts_with("Usage: bsed ") && help.contains("--follow-symlinks")
+        assert help.contains("--sandbox") && help.contains("--posix") && help.contains("s///e")
+        assert help.contains("not GNU sed") && !help.contains("gnu.org")
+        assert options(["--mode=gnu"]) is .None
+        let usage = std.sys.Stdio.Capture.stderr_text()?
+        assert usage == help
     }
 }

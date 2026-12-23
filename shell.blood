@@ -1,0 +1,63 @@
+namespace bsed
+
+// Only explicitly requested GNU e and s///e evaluate commands. The normal
+// interpreter never uses a shell. Pass bytes without encoding conversion;
+// NUL cannot be part of an argv element, so refuse it rather than executing
+// a truncated prefix. As in GNU sed, child exit status is not sed's status.
+priv fn shell_output(command: [u8], capture: bool, mut result: std.bytes.Bytes, mut out: Output)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, DestinationError } {
+    if command.find_byte(0, command.len(), 0) != command.len() {
+        std.sys.Stdio.eprintln("bsed: shell command contains NUL")
+        fail DestinationError {}
+    }
+    if !capture { separate(mut out) }
+    flush_output(mut out)?
+    let argv: Vec<std.bytes.Bytes> = []
+    for arg in ["/bin/sh", "-c"] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(arg)
+        argv.push(move bytes)
+    }
+    let script = std.bytes.Bytes.new()
+    script.push_bytes(command)
+    argv.push(move script)
+    let cmd = std.sys.RawCommand.new(move argv)
+    // spawn_stdout_raw creates its own pipe; Capture is for run_status.
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+        own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_stdout_raw(cmd, opts)?
+    result.clear()
+    try {
+        if capture {
+            while child.read_some(mut result)? > 0 {}
+        } else {
+            while child.read_some(mut out.data)? > 0 { flush_output(mut out)? }
+        }
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        },
+    }
+    let _ = child.close()?
+    if capture && !result.is_empty() && result.view_of()[result.len() - 1] == out.delimiter {
+        result.truncate(result.len() - 1)
+    }
+}
+
+// Check the complete script before opening any w destination or input file.
+priv fn sandbox_allows(script: Script, opts: Options) -> bool needs { std.sys.Stdio } {
+    if !opts.sandbox { return true }
+    for step in script.steps {
+        let forbidden = match step.command {
+            .Evaluate(_) | .Read(_) | .ReadFirst(_) | .ReadLine(_) | .Write(_) | .WriteFirst(_) => true,
+            .Substitute(sub) => sub.evaluate || !sub.write.is_empty(),
+            _ => false,
+        }
+        if forbidden {
+            std.sys.Stdio.eprintln("${script_location(opts, step.at)}e/r/w commands disabled in sandbox mode")
+            return false
+        }
+    }
+    true
+}

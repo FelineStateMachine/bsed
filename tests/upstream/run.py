@@ -84,6 +84,8 @@ def main():
     parser.add_argument('--editor', type=Path, default=Path('./bsed'))
     parser.add_argument('--mode', choices=['auto', 'posix', 'gnu', 'bsd', 'native'], default='auto')
     parser.add_argument('--only', nargs='+', choices=ADAPTERS, default=list(ADAPTERS))
+    parser.add_argument('--uutils-control', action='store_true',
+                        help='also replay uutils assertions on the pinned GNU reference')
     parser.add_argument('--cases', type=int, help='override each differential sample size')
     parser.add_argument('--cache', type=Path, default=Path('.compat/cache'))
     parser.add_argument('--reports', type=Path, default=Path('.compat/results'))
@@ -138,6 +140,23 @@ def main():
             items = json.loads(result.read_text())
             if not items:
                 raise ValueError(f'empty adapter result: {name}')
+            if name == 'uutils' and args.uutils_control:
+                # Recreate fixtures and give the reference the same argv[0].
+                control = run / 'uutils-control'
+                control.mkdir()
+                ref_dir = work / 'uutils-control'
+                ref_dir.mkdir()
+                ref = ref_dir / 'sed'
+                ref.symlink_to(reference)
+                print('Replaying uutils on GNU 4.10', flush=True)
+                sp.run([sys.executable, HERE / 'uutils.py', ref, cache, control, reference], check=True)
+                oracle = {t['name']: t['status'] for t in json.loads((control / 'uutils.json').read_text())}
+                if set(oracle) != {t['name'] for t in items}:
+                    raise ValueError('uutils test sets differ')
+                for item in items:
+                    item['control'] = oracle[item['name']]
+                result.write_text(json.dumps(items, indent=2) + '\n')
+                print(f'  uutils-control: {dict(Counter(oracle.values()))}', flush=True)
             for suite in dict.fromkeys(x['suite'] for x in items):
                 counts = Counter(x['status'] for x in items if x['suite'] == suite)
                 print(f'  {suite}: {dict(counts)}', flush=True)

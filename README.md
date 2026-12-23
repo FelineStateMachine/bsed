@@ -39,14 +39,28 @@ Test scripts on disposable data before using them to change real files.
 | At `q` | Print first, then pending text | Print first; preserve missing final LF |
 
 GNU mode also supports stepped and relative addresses, `0,/RE/`, `0r`,
-`F Q R T W z`, numeric quit statuses, `M`, `l N`, and replacement case
-conversion. macOS mode uses Darwin's non-enhanced regex syntax on macOS,
-BSD script separators, `,+N`, lazy `w` opens with `-a`, and BSD range and
-unterminated-line behavior. `-s` and both forms of `-i` restart numbering,
+`F Q R T W v z`, numeric quit statuses, `M`, `l N`, and replacement case
+conversion. GNU `--posix` requests GNU's stricter script syntax and warnings;
+it is not the same as bsed's default POSIX mode. GNU `--debug` prints the
+parsed program and traces input, commands and editing cycles to stdout.
+macOS mode uses Darwin's non-enhanced regex syntax on macOS, BSD script
+separators, `,+N`, `COLUMNS` for `l`, lazy `w` opens with `-a`, and BSD
+range and unterminated-line behavior. `-s` and both forms of `-i` restart numbering,
 ranges, and hold space for each operand.
 
-**In-place safety.** The input must be a regular file, not a symlink. The
-editor writes a temporary file in the same directory, checks and closes it,
+**GNU command execution.** Only GNU mode supports `e` and `s///e`. These
+run `/bin/sh -c` with your privileges. A bare `e` executes the pattern space;
+`s///e` can execute text derived from input. Trust both the script and any
+input used to form commands. Embedded NUL in a command is rejected.
+`--sandbox` rejects the entire program before editing if it contains `e`,
+`r`, `R`, `w`, `W`, `s///e` or `s///w`, even in an unreachable branch.
+This is a script restriction, not OS isolation: it does not block `-f`,
+input operands, `-i` or resource exhaustion.
+
+**In-place safety.** The input must be a regular file. By default bsed refuses
+a final symlink instead of replacing it as GNU sed does. In GNU mode,
+`--follow-symlinks` resolves the target, leaving the link intact and applying
+any backup suffix to the target path. The editor writes a temporary file in the same directory, checks and closes it,
 then renames it over the input. A requested backup uses a hard link and may
 replace an existing backup. GNU suffixes can interpolate `*`. Errors can
 leave earlier files edited or a backup updated; the whole command is not a
@@ -56,10 +70,13 @@ or extended attributes. A crash can leave a temporary file. As with sed,
 `-n -i` without an explicit print can empty a file; `w` destinations are
 separate writes, not protected by the in-place transaction.
 
-Not implemented: shell execution (`e`, `s///e`), GNU `--debug`,
-`--follow-symlinks`, `--sandbox`, and FreeBSD `-I`, among other extensions.
-Error text, option parsing, regex corner cases and some exit statuses differ.
-`--version` identifies bsed, not GNU sed. See [compatibility testing](tests/upstream/README.md).
+**Remaining differences.** `--version` identifies bsed, not GNU sed. The
+trace is not identical to GNU's (notably, it lacks regex register dumps).
+Error text, option parsing, malformed encodings, regex behavior and some
+exit statuses differ. On Darwin, a bounded byte matcher handles a subset
+of GNU intervals above libc's repeat limit on ASCII data. It does not cover
+all group, case-folding or multibyte combinations. BSD mode targets macOS,
+not FreeBSD `-I` or OpenBSD's bare `-i`. See [compatibility testing](tests/upstream/README.md).
 
 ## POSIX usage
 
@@ -121,12 +138,11 @@ with a backslash to continue onto another line.
 
 `package.blood` pins Blood 0.0.19. Building also needs a C compiler and system
 headers. `just test` builds the CLI, runs compiler checks, lint and unit tests,
-then compares output bytes in `tests/smoke.sh`, `tests/posix.sh`,
-`tests/files.sh`, `tests/utf8.sh` and `tests/modes.py` (Python 3). The UTF-8 suite skips if no suitable
-locale is installed. The shell scripts accept a path to another editor for
-comparison, for example `sh tests/posix.sh /usr/bin/sed`. Vendor dialects
-are useful references, not interchangeable test oracles.
-
+then runs the offline shell and Python 3 suites for POSIX, files, UTF-8,
+streaming, GNU commands, tracing, symlinks and macOS behavior. The UTF-8
+suite skips if no suitable locale is installed. For reference comparisons,
+try `sh tests/posix.sh /usr/bin/sed` or `python3 tests/bsd.py /usr/bin/sed`.
+Vendor dialects are useful references, not interchangeable test oracles.
 
 `just compat` is a **separate, opt-in** networked compatibility run. It
 builds a pinned GNU reference and runs seven upstream sources plus seeded

@@ -1,10 +1,12 @@
 namespace bsed
 
 // Darwin TRE can lose matches involving an empty backreference. Compile
-// only the straight-line, byte-oriented subset; libc still validates the RE.
+// only the straight-line, byte-oriented subset. Also handle large GNU
+// bounds beyond Darwin RE_DUP_MAX when this parser accepts every atom.
 priv struct Bre {
     code: Vec<BreOp>
     classes: Vec<[bool; 256]>
+    captures: u64 = 0
     anchored: bool
     end: bool
 }
@@ -56,14 +58,14 @@ priv fn bre_bound(src: [u8], mut at: u64) -> Option<u64> {
     let n: u64 = 0
     while at < src.len() && digit(src[at]) {
         n = n * 10 + (src[at] - '0').to_u64()
-        if n > 255 { return .None }
+        if n > 32767 { return .None }
         at += 1
     }
     if at == start { .None } else { .Some(n) }
 }
 
-priv fn compile_bre(src: [u8]) -> Option<Bre> {
-    let candidate = false
+priv fn compile_bre(src: [u8], extended: bool = false, large_bounds: bool = false) -> Option<Bre> {
+    let candidate = large_bounds && !src.is_empty()
     for i in 0..src.len() {
         if src[i] >= 128 { return .None }
         if i > 0 && src[i - 1] == '\\' && src[i] >= '1' && src[i] <= '9' { candidate = true }
@@ -74,6 +76,7 @@ priv fn compile_bre(src: [u8]) -> Option<Bre> {
     let closed: [bool; 10] = [false; 10]
     let count: u64 = 0
     let referenced = false
+    let large = false
     let at: u64 = 0
     if bre.anchored { at += 1 }
     while at < src.len() {
@@ -83,24 +86,40 @@ priv fn compile_bre(src: [u8]) -> Option<Bre> {
         if c == '$' && at == src.len() {
             bre.end = true
             break
-        } else if c == '^' || c == '$' || c == '*' {
+        } else if c == '^' || c == '$' || c == '*' ||
+            (extended && (c == '|' || c == '?' || c == '+' || c == '{')) {
             return .None
         } else if c == '.' {
             atom = .Any
         } else if c == '[' {
             let .Some(class_atom) = bre_class(src, mut at, mut bre) else { return .None }
             atom = class_atom
+        } else if extended && c == '(' {
+            count += 1
+            if count > 9 { return .None }
+            groups.push(count)
+            bre.code.push(BreOp { atom: .Save(2 * count) })
+            continue
+        } else if extended && c == ')' {
+            let group = groups.pop() ?? 0
+            if group == 0 { return .None }
+            closed[group] = true
+            bre.code.push(BreOp { atom: .Save(2 * group + 1) })
+            if at < src.len() && (src[at] == '*' || src[at] == '+' || src[at] == '?' || src[at] == '{') {
+                return .None
+            }
+            continue
         } else if c == '\\' {
             if at == src.len() { return .None }
             let e = src[at]
             at += 1
-            if e == '(' {
+            if e == '(' && !extended {
                 count += 1
                 if count > 9 { return .None }
                 groups.push(count)
                 bre.code.push(BreOp { atom: .Save(2 * count) })
                 continue
-            } else if e == ')' {
+            } else if e == ')' && !extended {
                 let group = groups.pop() ?? 0
                 if group == 0 { return .None }
                 closed[group] = true
@@ -111,7 +130,20 @@ priv fn compile_bre(src: [u8]) -> Option<Bre> {
                 if !closed[group] { return .None }
                 referenced = true
                 atom = .Ref(2 * group)
+            } else if large_bounds && (e == 'w' || e == 'W' || e == 's' || e == 'S') {
+                let table: [bool; 256] = [false; 256]
+                for i in 0..256 {
+                    let b = i.to_u8()
+                    let word = digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+                    let space = b == ' ' || (b >= 9 && b <= 13)
+                    table[i] = if e == 'w' { word } else if e == 'W' { !word } else if e == 's' { space } else { !space }
+                }
+                bre.classes.push(table)
+                atom = .Class(bre.classes.len() - 1)
             } else if e == '.' || e == '*' || e == '[' || e == '\\' || e == '^' || e == '$' {
+                atom = .Byte(e)
+            } else if extended && (e == '(' || e == ')' || e == '?' || e == '+' ||
+                e == '{' || e == '}' || e == '|') {
                 atom = .Byte(e)
             } else { return .None }
         }
@@ -120,8 +152,17 @@ priv fn compile_bre(src: [u8]) -> Option<Bre> {
             op.low = 0
             op.high = std.u64.MAX
             at += 1
-        } else if at + 1 < src.len() && src[at] == '\\' && src[at + 1] == '{' {
-            at += 2
+        } else if extended && at < src.len() && src[at] == '?' {
+            op.low = 0
+            op.high = 1
+            at += 1
+        } else if extended && at < src.len() && src[at] == '+' {
+            op.low = 1
+            op.high = std.u64.MAX
+            at += 1
+        } else if (extended && at < src.len() && src[at] == '{') ||
+            (!extended && at + 1 < src.len() && src[at] == '\\' && src[at + 1] == '{') {
+            at += if extended { 1 } else { 2 }
             let .Some(low) = bre_bound(src, mut at) else { return .None }
             op.low = low
             op.high = low
@@ -133,13 +174,25 @@ priv fn compile_bre(src: [u8]) -> Option<Bre> {
                     op.high = high
                 }
             }
-            if op.high < low || at + 1 >= src.len() || src[at] != '\\' || src[at + 1] != '}' { return .None }
-            at += 2
+            if op.high < low { return .None }
+            if low > 255 || (op.high != std.u64.MAX && op.high > 255) { large = true }
+            if extended {
+                if at >= src.len() || src[at] != '}' { return .None }
+                at += 1
+            } else {
+                if at + 1 >= src.len() || src[at] != '\\' || src[at + 1] != '}' { return .None }
+                at += 2
+            }
         }
         bre.code.push(op)
     }
-    if !referenced || !groups.is_empty() { return .None }
+    if !groups.is_empty() || (if large_bounds { !large } else { !referenced }) { return .None }
+    bre.captures = count
     .Some(move bre)
+}
+
+priv fn compile_ere_bre(src: [u8]) -> Option<Bre> {
+    compile_bre(src, true)
 }
 
 // Each repetition has a fixed stride on this path, even a backreference.
@@ -306,4 +359,44 @@ test "BRE reports budget exhaustion separately from a miss" {
     let pairs: [u64; 2] = [0; 2]
     let line: [u8; 63] = ['a'; 63]
     assert exec_bre(bre, line, 0, mut pairs) == -2
+}
+
+test "ERE backreference anchors choose leftmost longest end" {
+    let .Some(no) = compile_ere_bre(r#"^(.?)(.?).?\2\1$"#) else { assert false; return }
+    let pairs: [u64; 6] = [0; 6]
+    assert exec_bre(no, "ab", 0, mut pairs) == 0
+    let .Some(bre) = compile_ere_bre(r#"^(.?)(.?).?\2\1"#) else { assert false; return }
+    assert exec_bre(bre, "ab", 0, mut pairs) == 1
+    assert pairs[0] == 0 && pairs[1] == 1
+    assert pairs[2] == 0 && pairs[3] == 0 && pairs[4] == 0 && pairs[5] == 0
+}
+
+test "ERE atom bounds, escapes and nullable captures" {
+    let .Some(bound) = compile_ere_bre(r#"^(a{2})\1$"#) else { assert false; return }
+    let pairs: [u64; 4] = [0; 4]
+    assert exec_bre(bound, "aaaa", 0, mut pairs) == 1
+    assert pairs[0] == 0 && pairs[1] == 4 && pairs[2] == 0 && pairs[3] == 2
+    let .Some(lit) = compile_ere_bre(r#"^a{1,2}(b\.)\1$"#) else { assert false; return }
+    assert exec_bre(lit, "aab.b.", 0, mut pairs) == 1
+    assert pairs[2] == 2 && pairs[3] == 4
+    let .Some(plus) = compile_ere_bre(r#"^(a+)\1$"#) else { assert false; return }
+    assert exec_bre(plus, "aaaa", 0, mut pairs) == 1
+    assert pairs[2] == 0 && pairs[3] == 2
+    let .Some(empty) = compile_ere_bre(r#"^(a*)\1$"#) else { assert false; return }
+    assert exec_bre(empty, "aaaa", 0, mut pairs) == 1
+    assert pairs[2] == 0 && pairs[3] == 2
+}
+
+test "ERE fallback declines alternation, repeated groups and unsupported syntax" {
+    for src in [
+        r#"(a|b)\1"#,
+        r#"^(a)+\1$"#,
+        r#"^(a){2}\1$"#,
+        r#"^(a)\2$"#,
+        r#"^([[:alpha:]])\1$"#,
+        r#"^(a^b)\1$"#,
+        r#"(ab)"#,
+    ] {
+        assert compile_ere_bre(src) is .None
+    }
 }

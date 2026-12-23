@@ -17,6 +17,8 @@ priv fn transfer(mut dst: Space, src: Space, append: bool, delimiter: u8) {
 priv struct Output {
     data: std.bytes.Bytes
     pending_lf: bool = false
+    stdout_pending: bool = false
+    stderr_pending: bool = false
     queued: Vec<u64>
     readers: Vec<Reader>
     utf8: bool
@@ -80,7 +82,7 @@ priv fn close_readers(mut out: Output) needs { std.sys.Fs, std.sys.Stdio } {
     out.readers.clear()
 }
 
-priv fn copy_record(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn copy_record(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } {
     let index = for i in 0..out.readers.len() {
         if out.readers[i].path == path { break i }
     } else { out.readers.len() }
@@ -103,7 +105,7 @@ priv fn copy_record(path: str, mut out: Output) needs { std.sys.Fs, std.sys.Stdi
     }
 }
 
-priv fn drain_queue(script: Script, mut out: Output) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn drain_queue(script: Script, mut out: Output) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } fails { std.sys.IoError } {
     for i in 0..out.queued.len() {
         let pc = out.queued[i]
         match script.steps[pc].command {
@@ -111,10 +113,12 @@ priv fn drain_queue(script: Script, mut out: Output) needs { std.sys.Fs, std.sys
                 // GNU -z changes record separators, not the literal a text.
                 separate(mut out)
                 out.data.push_bytes(text)
-                out.data.push_byte('\n')
             },
             .ReadLine(path) => copy_record(path, mut out),
-            .Read(path) => copy_file(path, mut out)?,
+            .Read(path) => {
+                if out.dialect is .Gnu { separate(mut out) }
+                copy_file(path, mut out)?
+            },
             _ => {},
         }
     }
@@ -194,10 +198,18 @@ priv struct DestinationError {}
 priv fn write_selected(path: str, pattern: Space, mut out: Output, lazy: bool, mut files: Vec<Destination>)
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, DestinationError } {
     if out.dialect is .Gnu && path == "/dev/stdout" {
-        emit(mut out, pattern.data, pattern.terminated)
+        // GNU tracks a separate pending separator on each w stream, even
+        // when two streams ultimately target the same file descriptor.
+        flush_output(mut out)?
+        if out.stdout_pending { std.sys.Stdio.write_out([out.delimiter])? }
+        std.sys.Stdio.write_out(pattern.data)?
+        if pattern.terminated { std.sys.Stdio.write_out([out.delimiter])? }
+        out.stdout_pending = !pattern.terminated
         return
     }
     if out.dialect is .Gnu && path == "/dev/stderr" {
+        if out.stderr_pending { std.sys.Stdio.write_err_bytes([out.delimiter])? }
+        out.stderr_pending = !pattern.terminated
         std.sys.Stdio.write_err_bytes(pattern.data)?
         if pattern.terminated { std.sys.Stdio.write_err_bytes([out.delimiter])? }
         return

@@ -9,8 +9,10 @@ import hashlib
 import io
 import itertools
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -39,6 +41,7 @@ def sources(cache, work):
         for member in tar:
             if member.isfile() and member.name.startswith(prefix):
                 path = work / member.name[len(prefix):]
+                path.resolve().relative_to(work.resolve())
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(tar.extractfile(member).read())
         return tar.extractfile(root + 'by-util/test_sed.rs').read().decode()
@@ -52,23 +55,136 @@ def raw(value):
     return value.encode() if isinstance(value, str) else value
 
 
+def split_top(text, sep=','):
+    """Split on separators outside (), [] and {}."""
+    out, start, depth = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch in '([{':
+            depth += 1
+        elif ch in ')]}':
+            depth -= 1
+        elif ch == sep and depth == 0:
+            out.append(text[start:i])
+            start = i + 1
+    out.append(text[start:])
+    return [x.strip() for x in out if x.strip()]
+
+
+def format_value(fmt, args, scope):
+    """Rust-style literal format! with {} and {name} fields, no code eval."""
+    if not isinstance(fmt, str):
+        raise Skip('nonliteral Rust format')
+    try:
+        return fmt.format(*args, **{k: v for k, v in scope.items()
+                                    if isinstance(k, str) and k.isidentifier()})
+    except (IndexError, KeyError, ValueError):
+        raise Skip('nonliteral Rust format')
+
+
+def eval_expr(expr, scope):
+    """Evaluate the small, side-effect-free value subset used in tests."""
+    expr = expr.strip()
+    if not expr:
+        raise Skip('nonliteral Rust argument')
+    while expr.startswith('(') and expr.endswith(')'):
+        # Strip only a matching outer pair.
+        depth = 0
+        for i, ch in enumerate(expr):
+            depth += ch == '('
+            depth -= ch == ')'
+            if depth == 0 and i != len(expr) - 1:
+                break
+        else:
+            expr = expr[1:-1].strip()
+            continue
+        break
+    if expr.endswith('[..]'):
+        expr = expr[:-3].strip()
+    if expr.startswith('&'):
+        expr = expr[1:].strip()
+    for suffix in ('.to_owned()', '.to_string()', '.clone()', '.to_vec()', '.as_str()'):
+        if expr.endswith(suffix):
+            return eval_expr(expr[:-len(suffix)], scope)
+    if expr.startswith('Some(') and expr.endswith(')'):
+        return eval_expr(expr[5:-1], scope)
+    if expr.startswith('String::from(') and expr.endswith(')'):
+        return eval_expr(expr[12:-1], scope)
+    m = re.fullmatch(r'(.+)\.repeat\((\d+)\)', expr)
+    if m:
+        base = eval_expr(m[1], scope)
+        if not isinstance(base, (str, bytes)):
+            raise Skip('nonliteral Rust repeat')
+        return base * int(m[2])
+    for name, combine in (('format!', 'format'), ('concat!', 'concat')):
+        if expr.startswith(name + '(') and expr.endswith(')'):
+            items = split_top(expr[len(name) + 1:-1])
+            vals = [eval_expr(x, scope) for x in items]
+            if combine == 'concat':
+                if not vals:
+                    return ''
+                if isinstance(vals[0], bytes):
+                    return b''.join(vals)
+                return ''.join(vals)
+            if not vals:
+                raise Skip('nonliteral Rust format')
+            return format_value(vals[0], vals[1:], scope)
+    if expr.startswith('vec![') and expr.endswith(']'):
+        return [eval_expr(x, scope) for x in split_top(expr[5:-1])]
+    if expr.startswith('[') and expr.endswith(']'):
+        return [eval_expr(x, scope) for x in split_top(expr[1:-1])]
+    # PathBuf helpers on values bound to safe paths relative to work.
+    m = re.fullmatch(r'(.+)\.path\(\)', expr)
+    if m:
+        return eval_expr(m[1], scope)
+    m = re.fullmatch(r'(.+)\.(?:display\(\)|to_str\(\)\.(?:unwrap|expect\([^()]*\))\(\)|to_string_lossy\(\))', expr)
+    if m:
+        val = eval_expr(m[1], scope)
+        if isinstance(val, bytes):
+            return val.decode()
+        return str(val)
+    m = re.fullmatch(r'(.+)\.to_str\(\)\.expect\([^()]*\)', expr)
+    if m:
+        val = eval_expr(m[1], scope)
+        return val.decode() if isinstance(val, bytes) else str(val)
+    m = re.fullmatch(r'(.+)\.file_name\(\)\.unwrap\(\)(?:\.to_string_lossy\(\))?', expr)
+    if m:
+        return Path(str(eval_expr(m[1], scope))).name
+    m = re.fullmatch(r'(.+)\.with_file_name\((.*)\)', expr, re.S)
+    if m:
+        base = str(eval_expr(m[1], scope))
+        name = str(eval_expr(m[2], scope))
+        return str(Path(base).parent / name)
+    m = re.fullmatch(r'(\w+)\.path\(\)\.join\((.*)\)', expr)
+    if m:
+        base, name = scope.get(m[1]), eval_expr(m[2], scope)
+        if base is None:
+            raise Skip('unknown Rust path variable')
+        return str(Path(str(base)) / str(name))
+    m = re.fullmatch(r'(\w+)\.child\((.*)\)', expr)
+    if m:
+        base, name = scope.get(m[1]), eval_expr(m[2], scope)
+        if base is None:
+            raise Skip('unknown Rust path variable')
+        return str(Path(str(base)) / str(name))
+    m = re.fullmatch(r'script_path\((.*)\)', expr)
+    if m:
+        return eval_expr(m[1], scope)
+    if expr.endswith(')'):
+        m = re.search(r'\.(?:expect\([^()]*\)|unwrap\(\))$', expr)
+        if m:
+            return eval_expr(expr[:m.start()], scope)
+    if expr in scope:
+        return scope[expr]
+    if expr.isdecimal():
+        return int(expr)
+    if re.fullmatch(r'0o[0-7]+', expr):
+        return int(expr, 8)
+    raise Skip('nonliteral Rust argument')
+
+
 def values(expr, scope):
-    """Literal identifiers, numbers, and &[...] arrays only."""
-    def array(match):
-        scope['_array'] = values(match[1], scope)
-        return '_array'
-    expr = re.sub(r'Some\((\w+)\)', r'\1', expr)
-    expr = re.sub(r'&\[([^\[\]]*)\]', array, expr)
-    result = []
-    for key in expr.strip().rstrip(',').split(','):
-        key = key.strip()
-        if key in scope:
-            result.append(scope[key])
-        elif key.isdecimal():
-            result.append(int(key))
-        elif key:
-            raise Skip('nonliteral Rust argument')
-    return result
+    """Literal identifiers, numbers, arrays, concat!/format! of those."""
+    return [eval_expr(part, scope) for part in split_top(expr)]
 
 
 def tests(source):
@@ -159,11 +275,15 @@ def calls(body, scope, work):
 
 def compare(key, got, expected):
     if got != expected:
+        if not isinstance(got, (bytes, str)) or not isinstance(expected, type(got)):
+            raise AssertionError(f'{key}: expected {expected!r}, got {got!r}')
         i = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b), min(len(got), len(expected)))
         raise AssertionError(f'{key} byte {i}: expected {expected[i:i+60]!r}, got {got[i:i+60]!r}')
 
 
 def check(proc, checks):
+    if not checks:
+        raise Skip('no adapted command assertion')
     code = proc.returncode
     if code < 0:
         raise AssertionError(f'signal {-code}')
@@ -175,6 +295,9 @@ def check(proc, checks):
                 raise AssertionError(f'exit {code}, expected {want}: {proc.stderr[:150]!r}')
         elif key == 'sha256':
             compare(key, hashlib.sha256(proc.stdout).hexdigest(), expected)
+        elif key == 'stdout_only':
+            compare('stdout_only', proc.stdout, expected)
+            compare('stderr', proc.stderr, b'')
         else:
             data = proc.stdout if 'stdout' in key else proc.stderr
             if key.endswith('_contains'):
@@ -184,11 +307,360 @@ def check(proc, checks):
                 compare(key, data, expected or b'')
 
 
+
+def split_statements(body):
+    """Split a test body on top-level semicolons without running anything."""
+    out, start, depth = [], 0, 0
+    for i, ch in enumerate(body):
+        if ch in '([{':
+            depth += 1
+        elif ch in ')]}':
+            depth -= 1
+        elif ch == ';' and depth == 0:
+            out.append(body[start:i].strip())
+            start = i + 1
+    tail = body[start:].strip()
+    if tail:
+        out.append(tail)
+    return [x for x in out if x and x != 'Ok(())' and not x.startswith('use ')]
+
+
+def closing_paren(text, start):
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == '(':
+            depth += 1
+        elif text[i] == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+    raise Skip('nonliteral Rust call')
+
+
+def macro_args(text, name):
+    if not text.startswith(name + '(') or not text.endswith(')'):
+        raise Skip('nonliteral Rust assertion')
+    end = closing_paren(text, len(name))
+    if text[end + 1:].strip():
+        raise Skip('nonliteral Rust macro suffix')
+    return split_top(text[len(name) + 1:end])
+
+
+def parse_chain(rest, scope):
+    """Parse .method(args) chains; no Rust is evaluated, only argument tokens."""
+    out, i = [], 0
+    while i < len(rest):
+        while i < len(rest) and (rest[i].isspace() or rest[i] == '?'):
+            i += 1
+        if i == len(rest):
+            break
+        if rest[i] != '.':
+            raise Skip('Rust setup or assertion not adapted')
+        i += 1
+        m = re.match(r'[A-Za-z_]\w*', rest[i:])
+        if not m:
+            raise Skip('Rust setup or assertion not adapted')
+        name = m.group(0)
+        i += len(name)
+        while i < len(rest) and rest[i].isspace():
+            i += 1
+        if i >= len(rest) or rest[i] != '(':
+            raise Skip('unsupported Rust field or assertion')
+        end = closing_paren(rest, i)
+        args = [eval_expr(x, scope) for x in split_top(rest[i + 1:end])]
+        out.append((name, args))
+        i = end + 1
+    return out
+
+
+def run_rust_body(binary, work, body, scope):
+    """Safely replay the setup, command and assertion subset of test_sed.rs."""
+    work = work.resolve()
+    bindings = dict(scope)
+    scenes = {}
+    counter = [0]
+    case = Path(tempfile.mkdtemp(prefix='case-', dir=work))
+    case_rel = str(case.relative_to(work))
+    cwd = work
+    ran_command = False
+
+    def safe(rel):
+        p = Path(str(rel))
+        if p.is_absolute() or '..' in p.parts:
+            raise Skip('absolute path outside temporary directory')
+        full = work / p
+        try:
+            full.resolve(strict=False).relative_to(work)
+        except ValueError:
+            raise Skip('absolute path outside temporary directory')
+        return full
+
+    def new_temp(kind):
+        counter[0] += 1
+        if kind == 'file':
+            rel = str(Path(case_rel) / f'tmp{counter[0]}')
+            p = safe(rel)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'')
+            return rel
+        rel = str(Path(case_rel) / f'dir{counter[0]}')
+        safe(rel).mkdir(parents=True, exist_ok=True)
+        return rel
+
+    def bind(name, value):
+        if name != '_':
+            bindings[name] = value
+
+    def put(rel, data):
+        p = safe(rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(raw(data))
+
+    def get(rel):
+        return safe(rel).read_bytes()
+
+    def run_chain(stmt, base_cwd):
+        nonlocal ran_command
+        if stmt.startswith('new_ucmd!()'):
+            rest = stmt[len('new_ucmd!()'):]
+            run_cwd = base_cwd
+        else:
+            m = re.match(r'(\w+)\s*\.\s*ucmd\(\)', stmt, re.S)
+            if not m or m[1] not in scenes:
+                raise Skip('Rust setup or assertion not adapted')
+            rest = stmt[m.end():]
+            run_cwd = work / scenes[m[1]]
+        methods = parse_chain(rest, bindings)
+        argv, stdin, env, checks = [], b'', ENV.copy(), []
+        for method, args in methods:
+            value = args[0] if args else None
+            if method == 'arg':
+                argv.append(value)
+            elif method == 'args':
+                argv.extend(value)
+            elif method == 'pipe_in':
+                stdin = raw(value)
+            elif method == 'env':
+                env[str(args[0])] = str(args[1])
+            elif method == 'pipe_in_fixture':
+                stdin = get(value)
+            elif method == 'current_dir':
+                run_cwd = safe(value)
+            elif method == 'stdout_is_fixture':
+                checks.append(('stdout_is', get(value)))
+            elif method == 'stderr_only':
+                checks.extend([('no_stdout', None), ('stderr_is', raw(value))])
+            elif method == 'stdout_only':
+                checks.append(('stdout_only', raw(value)))
+            elif method in ('succeeds', 'fails', 'code_is', 'fails_with_code', 'no_stdout',
+                            'no_stderr', 'stdout_is', 'stdout_is_bytes', 'stderr_is',
+                            'stdout_contains', 'stderr_contains'):
+                checks.append((method, raw(value)))
+            elif method in ('ignore_stdin_write_error', 'timeout'):
+                continue
+            else:
+                raise Skip('unsupported uutests method ' + method)
+        for a in argv:
+            if not isinstance(a, str) or '/tmp/' in a:
+                raise Skip('absolute path outside temporary directory')
+            if re.search(r'(?:^|[\s;/])[wWrR]\s+/|/w\s+/', a):
+                raise Skip('absolute path outside temporary directory')
+        limit = 90 if any(a.endswith('.sed') for a in argv) else 5
+        proc = subprocess.run([binary, *argv], input=stdin, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, cwd=run_cwd, timeout=limit)
+        check(proc, checks)
+        ran_command = True
+
+    def assert_eq(args):
+        if len(args) < 2:
+            raise Skip('nonliteral Rust assertion')
+        lhs, rhs = args[0].strip(), args[1].strip()
+        m = re.fullmatch(r'(?:std::)?fs::read_to_string\((.*)\)\?', lhs)
+        if m:
+            got = get(eval_expr(m[1], bindings))
+            compare('assert_eq', got, raw(eval_expr(rhs, bindings)))
+            return
+        m = re.fullmatch(r'(\w+)\.reopen\(\)\?\.read_to_string\(&mut\s+(\w+)\)\?', lhs)
+        if m:
+            got = get(bindings[m[1]])
+            compare('assert_eq', got, raw(eval_expr(rhs, bindings)))
+            return
+        m = re.fullmatch(r'(?:std::)?fs::metadata\((.*)\)\?\.permissions\(\)\.mode\(\)\s*&\s*0o?([0-7]+)', lhs)
+        if m:
+            mode = stat.S_IMODE(os.stat(safe(eval_expr(m[1], bindings))).st_mode)
+            compare('mode', mode & int(m[2], 8), eval_expr(rhs, bindings))
+            return
+        m = re.fullmatch(r'(?:std::)?fs::read_dir\((.*)\)\?\.count\(\)', lhs)
+        if m:
+            d = safe(eval_expr(m[1], bindings))
+            compare('read_dir', len(list(d.iterdir())), eval_expr(rhs, bindings))
+            return
+        m = re.fullmatch(r'(\w+)\.fixtures\.read\((.*)\)', lhs)
+        if m and m[1] in scenes:
+            got = get(str(Path(scenes[m[1]]) / str(eval_expr(m[2], bindings))))
+            compare('fixture', got, raw(eval_expr(rhs, bindings)))
+            return
+        if re.fullmatch(r'\w+', lhs) and lhs in bindings:
+            left = bindings[lhs]
+            right = eval_expr(rhs, bindings)
+            if isinstance(left, int) or isinstance(right, int):
+                compare('assert_eq', left, right)
+            else:
+                compare('assert_eq', raw(left), raw(right))
+            return
+        raise Skip('nonliteral Rust assertion')
+
+    for stmt in split_statements(body):
+        stmt = stmt.strip()
+        if not stmt:
+            continue
+        if stmt.startswith('let '):
+            # Named tuple of paths, e.g. let (one, two, text) = (...)
+            m = re.match(r'let\s+(?:mut\s+)?\(([^)]*)\)\s*=\s*(.+)$', stmt, re.S)
+            if m:
+                names = [x.strip() for x in m[1].split(',')]
+                rhs = m[2].strip()
+                m2 = re.fullmatch(r'two_inputs\((.*)\)\??', rhs, re.S)
+                if m2:
+                    vals = [eval_expr(x, bindings) for x in split_top(m2[1])]
+                    if len(vals) != 2:
+                        raise Skip('nonliteral Rust setup')
+                    d = new_temp('dir')
+                    p1, p2 = str(Path(d) / 'input1'), str(Path(d) / 'input2')
+                    put(p1, vals[0])
+                    put(p2, vals[1])
+                    for n, v in zip(names, (d, p1, p2)):
+                        bind(n, v)
+                    continue
+                if rhs.startswith('(') and rhs.endswith(')?'):
+                    rhs = rhs[:-2]
+                if rhs.startswith('(') and rhs.endswith(')'):
+                    vals = [eval_expr(x, bindings) for x in split_top(rhs[1:-1])]
+                    for n, v in zip(names, vals):
+                        bind(n, v)
+                    continue
+                raise Skip('nonliteral Rust setup')
+            m = re.match(r'let\s+(?:mut\s+)?(\w+)\s*(?::[^=]+)?=\s*(.+)$', stmt, re.S)
+            if not m:
+                raise Skip('Rust setup or assertion not adapted')
+            var, rhs = m[1], m[2].strip()
+            if rhs.startswith('new_ucmd!()'):
+                raise Skip('Rust control flow not adapted')
+            if rhs.startswith('NamedTempFile::new()'):
+                bind(var, new_temp('file'))
+            elif rhs.startswith('tempfile::tempdir()') or rhs.startswith('assert_fs::TempDir::new()'):
+                bind(var, new_temp('dir'))
+            elif rhs.startswith('TestScenario::new'):
+                d = new_temp('dir')
+                bind(var, d)
+                scenes[var] = d
+            elif rhs.startswith('script_file('):
+                end = closing_paren(rhs, len('script_file'))
+                val = eval_expr(rhs[len('script_file('):end], bindings)
+                p = new_temp('file')
+                put(p, raw(val) + b'\n')
+                bind(var, p)
+            elif rhs in ('String::new()', 'String::default()'):
+                bind(var, b'')
+            elif rhs.startswith(('std::fs::read_to_string(', 'fs::read_to_string(')):
+                op = rhs.index('(')
+                end = closing_paren(rhs, op)
+                bind(var, get(eval_expr(rhs[op + 1:end], bindings)))
+            elif rhs.startswith(('std::fs::metadata(', 'fs::metadata(')):
+                op = rhs.index('(')
+                end = closing_paren(rhs, op)
+                mode = stat.S_IMODE(os.stat(safe(eval_expr(rhs[op + 1:end], bindings))).st_mode)
+                msk = re.search(r'&\s*0o?([0-7]+)', rhs[end:])
+                bind(var, mode & int(msk[1], 8) if msk else mode)
+            else:
+                bind(var, eval_expr(rhs, bindings))
+            continue
+        if stmt.startswith('assert_eq!'):
+            assert_eq(macro_args(stmt, 'assert_eq!'))
+            continue
+        if stmt.startswith('assert!'):
+            inner = macro_args(stmt, 'assert!')[0].strip()
+            neg = inner.startswith('!')
+            if neg:
+                inner = inner[1:].strip()
+            m = re.fullmatch(r'(.+?)\.path\(\)\.exists\(\)', inner)
+            if not m:
+                raise Skip('Rust setup or assertion not adapted')
+            exists = safe(eval_expr(m[1], bindings)).exists()
+            if exists == neg:
+                raise AssertionError(f'assert!({inner}) failed')
+            continue
+        if re.match(r'^(?:std::)?fs::write\(', stmt):
+            op = stmt.index('(')
+            end = closing_paren(stmt, op)
+            args = split_top(stmt[op + 1:end])
+            if len(args) != 2:
+                raise Skip('nonliteral Rust setup')
+            put(eval_expr(args[0], bindings), eval_expr(args[1], bindings))
+            continue
+        if re.match(r'^std::os::unix::fs::symlink\(', stmt):
+            op = stmt.index('(')
+            end = closing_paren(stmt, op)
+            args = split_top(stmt[op + 1:end])
+            if len(args) != 2:
+                raise Skip('nonliteral Rust setup')
+            target = safe(eval_expr(args[0], bindings))
+            link = safe(eval_expr(args[1], bindings))
+            link.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(target), str(link))
+            continue
+        if re.match(r'^std::fs::set_permissions\(', stmt):
+            op = stmt.index('(')
+            end = closing_paren(stmt, op)
+            args = split_top(stmt[op + 1:end])
+            mode = re.fullmatch(r'(?:std::fs::)?Permissions::from_mode\(0o([0-7]+)\)', args[1])
+            if not mode:
+                raise Skip('nonliteral Rust setup')
+            os.chmod(safe(eval_expr(args[0], bindings)), int(mode[1], 8))
+            continue
+        if re.match(r'^(?:std::)?fs::read_to_string\(', stmt):
+            # Standalone read result is only useful when bound; reject.
+            raise Skip('Rust setup or assertion not adapted')
+        m = re.fullmatch(r'(\w+)\.reopen\(\)\?\.read_to_string\(&mut\s+(\w+)\)\?', stmt)
+        if m:
+            bind(m[2], get(bindings[m[1]]))
+            continue
+        m = re.fullmatch(r'(\w+)\.fixtures\.(write|write_bytes)\((.*)\)\??', stmt, re.S)
+        if m and m[1] in scenes:
+            args = split_top(m[3])
+            if len(args) != 2:
+                raise Skip('nonliteral Rust setup')
+            rel = str(Path(scenes[m[1]]) / str(eval_expr(args[0], bindings)))
+            put(rel, eval_expr(args[1], bindings))
+            continue
+        m = re.match(r'(\w+)\s*\.\s*(write_all|write_str)\(', stmt)
+        if m:
+            op = stmt.index('(')
+            end = closing_paren(stmt, op)
+            val = eval_expr(stmt[op + 1:end], bindings)
+            if m[2] == 'write_str' and isinstance(val, str):
+                val = val.encode()
+            put(bindings[m[1]], val)
+            continue
+        if stmt.startswith('new_ucmd!()') or re.match(r'\w+\s*\.\s*ucmd\(\)', stmt, re.S):
+            run_chain(stmt, cwd)
+            continue
+        if stmt.startswith(('for ', 'if ', 'while ', 'match ')):
+            raise Skip('Rust control flow not adapted')
+        raise Skip('Rust setup or assertion not adapted')
+
+    if not ran_command:
+        raise Skip('no adapted command invocation')
+
+
 def replay(binary, work, name, body, scope):
     if scope is None:
         raise Skip(body)
     if name in ('test_help_mentions_uutils', 'test_version', 'test_fancy_regex_error'):
         raise Skip('uutils branding or backtracking limit')
+    if name in ('test_e_command_with_arg_runs_real_shell_command',
+                'test_e_command_rejected_with_sandbox_no_side_effect'):
+        raise Skip('e command shell execution not replayed from parsed Rust')
     files = {}
     # Three write tests use NamedTempFile and compare the resulting files to fixtures.
     writes = {
@@ -224,7 +696,13 @@ def replay(binary, work, name, body, scope):
             files[key] = raw(scope[f'expected{i}'])
         commands = [(scope['args'] + list(files), b'', ENV, success)]
     else:
-        commands = list(calls(body, scope, work))
+        try:
+            commands = list(calls(body, scope, work))
+        except Skip:
+            run_rust_body(binary, work, body, scope)
+            return
+    if not commands:
+        raise Skip('no adapted command invocation')
     for argv, stdin, env, checks in commands:
         limit = 90 if any(a.endswith('.sed') for a in argv) else 5
         proc = subprocess.run([binary, *argv], input=stdin, stdout=stdout, stderr=subprocess.PIPE,
@@ -236,7 +714,26 @@ def replay(binary, work, name, body, scope):
             compare(key, (work / key).read_bytes(), expected)
 
 
+def self_check():
+    """Focused regression checks for the literal Rust subset evaluator."""
+    scope = {'_a': 'a\n', '_b': 3, '_fmt': '{}-{}', '_x': 'x', '_r': 'ab',
+             'tmp': 'case/tmp'}
+    assert eval_expr('concat!(_a, _a)', scope) == 'a\na\n'
+    assert eval_expr('format!(_fmt, _x, _b)', scope) == 'x-3'
+    assert eval_expr('_r.repeat(3)', scope) == 'ababab'
+    assert eval_expr('tmp.path().to_str().unwrap()', scope) == 'case/tmp'
+    assert split_top('a, format!("{}-{}", x, y), [1, 2]', ',') == [
+        'a', 'format!("{}-{}", x, y)', '[1, 2]']
+    try:
+        eval_expr('some_rust_call()', scope)
+    except Skip:
+        pass
+    else:
+        raise AssertionError('unknown Rust expression was not skipped')
+
+
 def main(binary, cache, report, reference):
+    self_check()
     cache, scratch = cache / 'uutils', report / 'uutils'
     for directory in (cache, scratch):
         directory.mkdir(exist_ok=True, parents=True)

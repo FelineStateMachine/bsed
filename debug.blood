@@ -1,0 +1,190 @@
+namespace bsed
+// GNU --debug: normalized program dump and cycle tracing. Escaping matches
+// GNU's debug printer: printable ASCII literal, named controls, \oNNN bytes.
+priv fn debug_indent(depth: u64, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < depth { out.push_str("  "); i += 1 }
+}
+priv fn debug_char(b: u8, mut out: std.bytes.Bytes) {
+    if b >= 32 && b < 127 && b != '\\' { out.push_byte(b); return }
+    let named: u8 = match b {
+        7 => 'a', 12 => 'f', 13 => 'r', 9 => 't', 11 => 'v', 10 => 'n', '\\' => '\\', _ => 0,
+    }
+    out.push_byte('\\')
+    if named != 0 { out.push_byte(named); return }
+    out.push_byte('o'); out.push_byte('0' + b / 64); out.push_byte('0' + b / 8 % 8); out.push_byte('0' + b % 8)
+}
+priv fn debug_regex_at(script: Script, index: u64, mut out: std.bytes.Bytes) {
+    if index == 0 { out.push_str("//"); return }
+    let source = script.expressions[index - 1].source
+    out.push_byte('/')
+    let i: u64 = 0
+    while i < source.len() {
+        let b = source.byte(i)
+        if b == '/' { out.push_str("\\/") } else { debug_char(b, mut out) }
+        i += 1
+    }
+    out.push_byte('/')
+}
+priv fn debug_address(script: Script, address: Address, mut out: std.bytes.Bytes) {
+    match address {
+        .All => {},
+        .Number(n) => out.push_u64(n),
+        .Last => out.push_byte('$'),
+        .Regex(index) => {
+            debug_regex_at(script, index, mut out)
+            if index > 0 {
+                let expr = script.expressions[index - 1]
+                if expr.insensitive { out.push_byte('I') }; if expr.multiline { out.push_byte('M') }
+            }
+        },
+        .Step(n, stride) => { out.push_u64(n); out.push_byte('~'); out.push_u64(stride) },
+        .Plus(n) => { out.push_byte('+'); out.push_u64(n) },
+        .Multiple(n) => { out.push_byte('~'); out.push_u64(n) },
+    }
+}
+priv fn debug_sub(script: Script, sub: Sub, mut out: std.bytes.Bytes) {
+    out.push_byte('s'); debug_regex_at(script, sub.regex, mut out)
+    out.push_bytes(sub.replacement); out.push_byte('/')
+    if sub.regex > 0 {
+        let expr = script.expressions[sub.regex - 1]
+        if expr.insensitive { out.push_byte('i') }; if expr.multiline { out.push_byte('m') }
+    }
+    if sub.global { out.push_byte('g') }
+    if sub.print && !sub.print_after { out.push_byte('p') }
+    if sub.evaluate { out.push_byte('e') }
+    if sub.print_after { out.push_byte('p') }
+    if sub.numbered { out.push_u64(sub.occurrence) }
+    if !sub.write.is_empty() { out.push_byte('w'); out.push_str(sub.write) }
+}
+priv fn debug_jump_label(script: Script, target: u64, mut out: std.bytes.Bytes) {
+    if target < script.steps.len() {
+        let name = script.steps[target].label
+        if !name.is_empty() { out.push_byte(' '); out.push_str(name) }
+    }
+}
+// GNU keeps the text's terminating newline, giving a blank dump line.
+priv fn debug_text(op: u8, text: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(op); out.push_byte('\\'); out.push_bytes(text)
+    if text.len() > 0 { out.push_byte('\n') }
+}
+priv fn debug_exit(code: u8, mut out: std.bytes.Bytes) {
+    if code != 0 { out.push_byte(' '); out.push_u64(code.to_u64()) }
+}
+priv fn debug_function(script: Script, command: Command, mut out: std.bytes.Bytes) {
+    let simple: u8 = match command {
+        .Print => 'p', .Delete => 'd', .FirstPrint => 'P', .FirstDelete => 'D', .Clear => 'z',
+        .FileName => 'F', .Hold => 'h', .HoldAppend => 'H', .Get => 'g', .GetAppend => 'G',
+        .Exchange => 'x', .Next => 'n', .NextAppend => 'N', .LineNumber => '=', .Label => ':',
+        .Group(_) => '{', _ => 0,
+    }
+    if simple != 0 { out.push_byte(simple); return }
+    match command {
+        .Substitute(sub) => debug_sub(script, sub, mut out),
+        .Translate(from, to) => { out.push_str("y/"); out.push_str(from); out.push_byte('/'); out.push_str(to); out.push_byte('/') },
+        .Evaluate(cmd) => {
+            out.push_byte('e')
+            if cmd is .Some(text) { out.push_byte(' '); out.push_bytes(text) }
+        },
+        .Append(text) => { out.push_str("a\\"); out.push_bytes(text) },
+        .Insert(text) => debug_text('i', text, mut out),
+        .Change(text) => debug_text('c', text, mut out),
+        .Read(path) | .ReadFirst(path) => { out.push_str("r "); out.push_str(path) },
+        .ReadLine(path) => { out.push_str("R "); out.push_str(path) },
+        .Write(path) => { out.push_byte('w'); out.push_str(path) },
+        .WriteFirst(path) => { out.push_byte('W'); out.push_str(path) },
+        .Branch(target) => { out.push_byte('b'); debug_jump_label(script, target, mut out) },
+        .Test(target) => { out.push_byte('t'); debug_jump_label(script, target, mut out) },
+        .TestNot(target) => { out.push_byte('T'); debug_jump_label(script, target, mut out) },
+        .Quit(code) => { out.push_byte('q'); debug_exit(code, mut out) },
+        .QuietQuit(code) => { out.push_byte('Q'); debug_exit(code, mut out) },
+        .List(width) => {
+            out.push_byte('l')
+            if width is .Some(limit) { out.push_byte(' '); out.push_u64(limit) }
+        },
+        _ => {},
+    }
+}
+// Indentation level for the command at pc, counted from enclosing groups.
+priv fn debug_depth(script: Script, pc: u64) -> u64 {
+    let depth: u64 = 1
+    for j in 0..pc {
+        if script.steps[j].command is .Group(target) { if target > pc { depth += 1 } }
+    }
+    depth
+}
+// Print closing braces reached at target, innermost first.
+priv fn debug_closes(script: Script, target: u64, prefix: str, mut out: std.bytes.Bytes) {
+    let k: u64 = script.steps.len()
+    while k > 0 {
+        k -= 1
+        if script.steps[k].command is .Group(end) {
+            if end == target {
+                let level = debug_depth(script, k)
+                out.push_str(prefix); debug_indent(if prefix.is_empty() { level } else { level - 1 }, mut out); out.push_str("}\n")
+            }
+        }
+    }
+}
+priv fn debug_command(script: Script, pc: u64, prefix: str, mut out: std.bytes.Bytes) {
+    let step = script.steps[pc]
+    out.push_str(prefix)
+    let level = debug_depth(script, pc)
+    debug_indent(if prefix.is_empty() { level } else { level - 1 }, mut out)
+    let addressed = !(step.first is .All)
+    if addressed {
+        debug_address(script, step.first, mut out)
+        if !(step.second is .All) { out.push_byte(','); debug_address(script, step.second, mut out) }
+    }
+    if step.invert { out.push_byte('!') }; if addressed { out.push_byte(' ') }
+    if step.command is .Label { out.push_byte(':'); out.push_str(step.label) } else { debug_function(script, step.command, mut out) }
+    out.push_byte('\n')
+}
+priv fn debug_program(script: Script, mut out: std.bytes.Bytes) {
+    out.push_str("SED PROGRAM:\n")
+    let pc: u64 = 0
+    while pc < script.steps.len() {
+        debug_closes(script, pc, "", mut out)
+        debug_command(script, pc, "", mut out)
+        pc += 1
+    }
+    debug_closes(script, script.steps.len(), "", mut out)
+}
+priv fn debug_space(label: str, line: [u8], mut out: std.bytes.Bytes) {
+    out.push_str(label); for b in line { debug_char(b, mut out) }; out.push_byte('\n')
+}
+// GNU writes debug to stdout even when -i redirects edited data.
+priv fn debug_emit(opts: Options, mut out: Output, text: std.bytes.Bytes)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if opts.inplace { std.sys.Stdio.write_out(text)? } else { out.data.push_bytes(text) }
+}
+priv fn debug_trace_cycle(opts: Options, mut out: Output, input: Input, operands: Vec<str>, pattern: Space)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new(); text.push_str("INPUT:   '")
+    if input.source is .Stdin || operands.is_empty() || input.current == 0 || input.current > operands.len() { text.push_str("STDIN") } else { text.push_str(operands[input.current - 1]) }
+    text.push_str("' line "); text.push_u64(input.number); text.push_byte('\n')
+    debug_space("PATTERN: ", pattern.data.view_of(), mut text)
+    debug_emit(opts, mut out, text)?
+}
+priv fn debug_trace_command(opts: Options, mut out: Output, script: Script, pc: u64, closes: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new(); if closes { debug_closes(script, pc, "COMMAND: ", mut text) }
+    debug_command(script, pc, "COMMAND: ", mut text); debug_emit(opts, mut out, text)?
+}
+priv fn debug_trace_close(opts: Options, mut out: Output, script: Script, pc: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new(); text.push_str("COMMAND: ")
+    debug_indent(debug_depth(script, pc) - 1, mut text); text.push_str("}\n"); debug_emit(opts, mut out, text)?
+}
+priv fn debug_trace_closes(opts: Options, mut out: Output, script: Script, target: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    debug_closes(script, target, "COMMAND: ", mut text); debug_emit(opts, mut out, text)?
+}
+priv fn debug_trace_space(opts: Options, mut out: Output, label: str, line: [u8])
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new(); debug_space(label, line, mut text); debug_emit(opts, mut out, text)?
+}
+priv fn debug_trace_end(opts: Options, mut out: Output) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new(); text.push_str("END-OF-CYCLE:\n"); debug_emit(opts, mut out, text)?
+}

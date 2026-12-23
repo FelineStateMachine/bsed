@@ -3,7 +3,7 @@ namespace bsed
 // Read only when a command actually needs more input. This also ensures that
 // queued r files are observed after prior w commands, and before the read.
 priv fn before_read(script: Script, input: Input, mut out: Output)
-    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace } fails { std.sys.IoError } {
     if !out.queued.is_empty() { drain_queue(script, mut out)? }
     if out.data.is_empty() { return }
     // A buffered fragment is not a complete next record. Flush before
@@ -16,7 +16,7 @@ priv fn before_read(script: Script, input: Input, mut out: Output)
 }
 
 priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: Matcher, mut input: Input, mut files: Vec<Destination>, mut out: Output)
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters } fails { std.sys.IoError, RegexError, DestinationError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, std.sys.Process, InPlace } fails { std.sys.IoError, RegexError, DestinationError } {
     let pattern = Space { data: std.bytes.Bytes.new() }
     let hold = Space { data: std.bytes.Bytes.new() }
     let scratch = std.bytes.Bytes.new()
@@ -26,11 +26,14 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
         before_read(script, input, mut out)?
         if !read_line(mut input, operands, mut pattern.data) { return }
         pattern.terminated = input.terminated
+        if opts.debug { debug_trace_cycle(opts, mut out, input, operands, pattern)? }
         let changed = false
         let pc: u64 = 0
         let deleted = false
+        let sequential = true; let trace_end = true
         while pc < script.steps.len() {
             if out.data.len() >= 65536 { flush_output(mut out)? }
+            if opts.debug { debug_trace_command(opts, mut out, script, pc, sequential)? }
             let step = script.steps[pc]
             // A $ address may block on lookahead. Publish earlier output
             // first, without draining a/r until a command requests input.
@@ -41,26 +44,35 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
             let state = ranges[pc]
             let selected = select_step(step, mut state, pattern, mut matcher, mut input, operands, opts.dialect)?
             ranges[pc] = state
-            pc += 1
+            pc += 1; sequential = true
             if !selected {
-                if step.command is .Group(target) { pc = target }
+                if step.command is .Group(target) {
+                    if opts.debug { debug_trace_close(opts, mut out, script, pc - 1)? }
+                    pc = target; sequential = false
+                }
                 continue
             }
             match step.command {
                 .Label | .Group(_) => {},
-                .Branch(target) => pc = target,
-                .TestNot(target) => {
-                    if !changed { pc = target }
-                    changed = false
-                },
-                .Clear => pattern.data.clear(),
+                .Branch(target) => { pc = target; sequential = false },
+                .TestNot(target) => { if !changed { pc = target; sequential = false }; changed = false },
+                .Clear => { pattern.data.clear(); if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? } },
                 .FileName => {
-                    let path = if operands.is_empty() { "-" } else { operands[input.current - 1] }
+                    let path = if input.follow { input.current_path } else if operands.is_empty() { "-" } else { operands[input.current - 1] }
                     emit(mut out, script_bytes(path, input.utf8), true)
                 },
                 .Test(target) => {
-                    if changed { pc = target }
+                    if changed { pc = target; sequential = false }
                     changed = false
+                },
+                .Evaluate(command) => {
+                    if command is .Some(text) {
+                        shell_output(text, false, mut scratch, mut out)?
+                    } else {
+                        shell_output(pattern.data, true, mut scratch, mut out)?
+                        std.mem.swap(mut pattern.data, mut scratch)
+                        pattern.terminated = true
+                    }
                 },
                 .Print => emit(mut out, pattern.data, pattern.terminated),
                 .FirstPrint => {
@@ -68,16 +80,14 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                     let end = std.bytes.find_byte(bytes, 0, bytes.len(), input.delimiter)
                     emit(mut out, bytes[..end], end < bytes.len() || pattern.terminated)
                 },
-                .Delete => {
-                    deleted = true
-                    break
-                },
+                .Delete => { deleted = true; sequential = false; break },
                 .FirstDelete => {
                     let bytes = pattern.data.view_of()
                     let end = std.bytes.find_byte(bytes, 0, bytes.len(), input.delimiter)
-                    if end == bytes.len() { deleted = true; break }
+                    if end == bytes.len() { deleted = true; trace_end = false; sequential = false; break }
                     pattern.data.consume(end + 1)
-                    pc = 0
+                    if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? }
+                    pc = 0; sequential = false
                 },
                 .QuietQuit(code) => { input.quit = true; input.quit_code = code; return },
                 .Quit(code) => {
@@ -93,32 +103,46 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 .Next => {
                     if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
                     before_read(script, input, mut out)?
-                    if !read_line(mut input, operands, mut pattern.data) { return }
-                    pattern.terminated = input.terminated
-                    changed = false
+                    if !read_line(mut input, operands, mut pattern.data) {
+                        if opts.debug { debug_trace_end(opts, mut out)? }; return
+                    }
+                    pattern.terminated = input.terminated; changed = false
+                    if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? }
                 },
                 .NextAppend => {
                     if opts.dialect is .Gnu && !opts.posix_env {
                         flush_output(mut out)?
                         if is_last(mut input, operands) {
-                            if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
-                            drain_queue(script, mut out)?
-                            return
+                            if opts.debug { debug_trace_end(opts, mut out)? }
+                            if !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }; drain_queue(script, mut out)?; return
                         }
                     }
                     before_read(script, input, mut out)?
                     // POSIX N at EOF does not auto-print the old pattern space.
-                    if !read_line(mut input, operands, mut scratch) { return }
-                    pattern.data.push_byte(input.delimiter)
-                    pattern.data.push_bytes(scratch)
-                    pattern.terminated = input.terminated
-                    changed = false
+                    if !read_line(mut input, operands, mut scratch) {
+                        if opts.debug { debug_trace_end(opts, mut out)? }; return
+                    }
+                    pattern.data.push_byte(input.delimiter); pattern.data.push_bytes(scratch)
+                    pattern.terminated = input.terminated; changed = false
+                    if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? }
                 },
-                .Hold => transfer(mut hold, pattern, false, input.delimiter),
-                .HoldAppend => transfer(mut hold, pattern, true, input.delimiter),
-                .Get => transfer(mut pattern, hold, false, input.delimiter),
-                .GetAppend => transfer(mut pattern, hold, true, input.delimiter),
-                .Exchange => std.mem.swap(mut pattern, mut hold),
+                .Hold | .HoldAppend => {
+                    transfer(mut hold, pattern, step.command is .HoldAppend, input.delimiter)
+                    if opts.debug { debug_trace_space(opts, mut out, "HOLD:    ", hold.data.view_of())? }
+                },
+                .Get | .GetAppend | .Exchange => {
+                    let terminated = pattern.terminated
+                    if step.command is .Exchange {
+                        std.mem.swap(mut pattern, mut hold)
+                    } else {
+                        transfer(mut pattern, hold, step.command is .GetAppend, input.delimiter)
+                    }
+                    if opts.dialect is .Bsd { pattern.terminated = terminated }
+                    if opts.debug {
+                        debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())?
+                        if step.command is .Exchange { debug_trace_space(opts, mut out, "HOLD:    ", hold.data.view_of())? }
+                    }
+                },
                 .LineNumber => {
                     separate(mut out)
                     out.data.push_u64(input.number)
@@ -140,8 +164,7 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                     if emit_text {
                         emit(mut out, text, true)
                     }
-                    deleted = true
-                    break
+                    deleted = true; sequential = false; break
                 },
                 .WriteFirst(path) => {
                     let bytes = pattern.data.view_of()
@@ -152,8 +175,14 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 },
                 .Write(path) => write_selected(path, pattern, mut out, opts.lazy, mut files)?,
                 .Translate(from, to) => {
-                    translate(pattern.data, from, to, mut scratch)
+                    if opts.raw_script {
+                        scratch.clear()
+                        translate_utf8(pattern.data, decode_bytes(from), decode_bytes(to), false, mut scratch)
+                    } else {
+                        translate(pattern.data, from, to, opts.dialect, mut scratch)
+                    }
                     std.mem.swap(mut pattern.data, mut scratch)
+                    if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? }
                 },
                 .Substitute(sub) => {
                     let status = substitute(mut matcher, sub, pattern.data, mut scratch)
@@ -161,11 +190,21 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                     if status == 1 {
                         changed = true
                         std.mem.swap(mut pattern.data, mut scratch)
-                        if sub.print { emit(mut out, pattern.data, pattern.terminated) }
+                        if sub.print && !sub.print_after { emit(mut out, pattern.data, pattern.terminated) }
+                        if sub.evaluate {
+                            shell_output(pattern.data, true, mut scratch, mut out)?
+                            std.mem.swap(mut pattern.data, mut scratch)
+                        }
+                        if sub.print_after { emit(mut out, pattern.data, pattern.terminated) }
                         if !sub.write.is_empty() { write_selected(sub.write, pattern, mut out, opts.lazy, mut files)? }
                     }
+                    if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? }
                 },
             }
+        }
+        if opts.debug {
+            if sequential && pc == script.steps.len() { debug_trace_closes(opts, mut out, script, pc)? }
+            if trace_end { debug_trace_end(opts, mut out)? }
         }
         if !deleted && !opts.quiet { emit(mut out, pattern.data, pattern.terminated) }
     }

@@ -20,10 +20,44 @@ static Entry source = { .dir = -1 }, backup = { .dir = -1 };
 static int input = -1, output = -1;
 static struct stat original, created;
 static char temp[32];
+static int error_stage = 0;
+
+// Stage of the most recent start failure, for caller diagnostics.
+// 1 source/pin, 3 not regular, 5 backup pin, 6 temp create.
+int32_t bsed_inplace_stage(void) { return error_stage; }
 
 static int fail_with(int code) {
     errno = code;
     return -1;
+}
+
+// Resolve the final component through symlink chains without modifying the
+// original operand. Only the last component is replaced (like GNU sed's
+// follow_symlink); relative targets are resolved against that component's
+// lexical directory. The resolved path is then pinned and verified in start().
+int32_t bsed_inplace_resolve(const char *bytes, size_t len, char *out, size_t cap) {
+    char path[PATH_MAX];
+    if (len >= sizeof path) return fail_with(ENAMETOOLONG);
+    if (!len || memchr(bytes, 0, len)) return fail_with(EINVAL);
+    memcpy(path, bytes, len);
+    path[len] = 0;
+    for (unsigned links = 0; ; ++links) {
+        char target[PATH_MAX];
+        ssize_t n = readlink(path, target, sizeof target);
+        if (n < 0) {
+            if (errno != EINVAL) return -1;
+            if (len > cap) return fail_with(ENAMETOOLONG);
+            memcpy(out, path, len);
+            return (int32_t)len;
+        }
+        if (links >= 40) return fail_with(ELOOP);
+        char *slash = strrchr(path, '/');
+        size_t dirlen = target[0] != '/' && slash ? (size_t)(slash + 1 - path) : 0;
+        len = dirlen + (size_t)n;
+        if (len >= sizeof path) return fail_with(ENAMETOOLONG);
+        memcpy(path + dirlen, target, (size_t)n);
+        path[len] = 0;
+    }
 }
 
 static int pin(Entry *entry, const char *bytes, size_t len) {
@@ -66,22 +100,27 @@ static void reset(void) {
 
 int32_t bsed_inplace_start(const char *path, size_t len, const char *dest, size_t n) {
     int saved;
+    error_stage = 0;
     if (output >= 0) return fail_with(EBUSY);
-    if (pin(&source, path, len) < 0) return -1;
-    if (fstatat(source.dir, source.name, &original, AT_SYMLINK_NOFOLLOW) < 0) goto fail;
+    if (pin(&source, path, len) < 0) { error_stage = 1; goto fail; }
+    if (fstatat(source.dir, source.name, &original, AT_SYMLINK_NOFOLLOW) < 0) { error_stage = 1; goto fail; }
+    error_stage = 3;
     if (!S_ISREG(original.st_mode)) {
         errno = S_ISLNK(original.st_mode) ? ELOOP : EINVAL;
         goto fail;
     }
+    error_stage = 1;
     input = openat(source.dir, source.name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     struct stat opened;
-    if (input < 0 || fstat(input, &opened) < 0) goto fail;
+    if (input < 0) { error_stage = 1; goto fail; }
+    if (fstat(input, &opened) < 0) { error_stage = 1; goto fail; }
     if (!same(&opened, &original)) { errno = EBUSY; goto fail; }
-    if (n && pin(&backup, dest, n) < 0) goto fail;
+    if (n && pin(&backup, dest, n) < 0) { error_stage = 5; goto fail; }
+    error_stage = 6;
     if (random_name(temp) < 0) goto fail;
     output = openat(source.dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (output < 0) goto fail;
-    if (fstat(output, &created) == 0) return output;
+    if (fstat(output, &created) == 0) { error_stage = 0; return output; }
 fail:
     saved = errno;
     if (output >= 0) unlinkat(source.dir, temp, 0);

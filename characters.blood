@@ -17,37 +17,46 @@ priv fn translate_bytes(line: [u8], from: [u8], to: [u8], mut out: std.bytes.Byt
     for b in line { out.push_byte(table[b.to_u64()]) }
 }
 
-priv fn translate_utf8(line: [u8], from: str, to: str, mut out: std.bytes.Bytes) {
-    // Unlike byte translation, a replacement may change the encoded length.
+// Malformed bytes are independent translation units, distinct from all
+// Unicode scalars. Map them above the Unicode range, never into valid text.
+priv fn next_unit(bytes: [u8], mut at: u64) -> u32 {
+    if (try std.bytes.decode_utf8_at(bytes, at)) is .Ok(d) {
+        at += d.len
+        return d.c
+    }
+    at += 1
+    1114112 + bytes[at - 1].to_u32()
+}
+
+priv fn unit_count(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() { let _ = next_unit(bytes, mut at); count += 1 }
+    count
+}
+
+priv fn translate_utf8(line: [u8], from: [u8], to: [u8], overwrite: bool, mut out: std.bytes.Bytes) {
     let table: Map<u32, u32> = Map.new()
     let at: u64 = 0
-    for c in from.chars() {
-        let key: u32 = c
-        let replacement = std.text.decode_char(to, at)
-        let value: u32 = replacement.c
-        // POSIX leaves duplicate sources undefined; GNU uses the first in UTF-8.
-        if !table.contains(key) { table.insert(key, value) }
-        at += replacement.len
+    let dest: u64 = 0
+    while at < from.len() {
+        let key = next_unit(from, mut at)
+        let value = next_unit(to, mut dest)
+        if overwrite || !table.contains(key) { table.insert(key, value) }
     }
     at = 0
     while at < line.len() {
-        let d = std.bytes.decode_utf8_at(line, at) catch {
-            std.Malformed { .. } => {
-                out.push_byte(line[at])
-                at += 1
-                continue
-            }
-        }
-        let cp: u32 = d.c
-        out.push_scalar(table.get(cp) ?? cp)
-        at += d.len
+        let cp = next_unit(line, mut at)
+        let value = table.get(cp) ?? cp
+        if value >= 1114112 { out.push_byte((value - 1114112).to_u8()) }
+        else { out.push_scalar(value) }
     }
 }
 
-priv fn translate(line: [u8], from: str, to: str, mut out: std.bytes.Bytes) needs { Characters } {
+priv fn translate(line: [u8], from: str, to: str, dialect: Dialect, mut out: std.bytes.Bytes) needs { Characters } {
     out.clear()
     if utf8_locale() {
-        translate_utf8(line, from, to, mut out)
+        translate_utf8(line, from, to, dialect is .Bsd, mut out)
     } else {
         translate_bytes(line, decode_bytes(from), decode_bytes(to), mut out)
     }
@@ -67,8 +76,8 @@ priv fn list_escape(b: u8) -> u8 {
 }
 
 // Reserve column 70 for the continuation backslash or final dollar sign.
-priv fn list_fold(mut column: u64, width: u64, limit: u64, mut out: std.bytes.Bytes) {
-    if limit > 0 && column + width >= limit {
+priv fn list_fold(mut column: u64, width: u64, limit: u64, zero_folds: bool, mut out: std.bytes.Bytes) {
+    if (zero_folds || limit > 0) && column + width >= limit {
         out.push_str("\\\n")
         column = 0
     }
@@ -81,6 +90,7 @@ priv fn list_line(line: [u8], mut out: std.bytes.Bytes) needs { Characters } {
 
 priv fn list_records(line: [u8], mut out: std.bytes.Bytes, dialect: Dialect, limit: u64, delimiter: u8) needs { Characters } {
     let utf8 = utf8_locale() && !(dialect is .Gnu)
+    let zero_folds = dialect is .Bsd
     let column: u64 = 0
     let at: u64 = 0
     while at < line.len() {
@@ -90,31 +100,43 @@ priv fn list_records(line: [u8], mut out: std.bytes.Bytes, dialect: Dialect, lim
         if b >= 194 && utf8 {
             if (try std.bytes.decode_utf8_at(line, at)) is .Ok(d) {
                 if Characters.printable(d.c) != 0 {
-                    list_fold(mut column, 1, limit, mut out)
+                    list_fold(mut column, 1, limit, zero_folds, mut out)
                     out.push_bytes(line[at..at + d.len])
                     at += d.len
                     continue
                 }
+            } else if dialect is .Bsd && b >= 160 {
+                list_fold(mut column, 1, limit, zero_folds, mut out)
+                out.push_byte(b)
+                at += 1
+                continue
             }
+        } else if dialect is .Bsd && utf8 && b >= 160 {
+            list_fold(mut column, 1, limit, zero_folds, mut out)
+            out.push_byte(b)
+            at += 1
+            continue
         }
         // The l command marks the end of *each* line. LF is not one
         // of its named escapes, even in a multiline pattern space.
         if b == '\n' && !(dialect is .Gnu) {
-            out.push_str("$$\n")
+            if dialect is .Bsd { list_fold(mut column, 1, limit, true, mut out) }
+            out.push_byte('$')
+            out.push_byte('\n')
             column = 0
             at += 1
             continue
         }
-        let escape: u8 = if b == '\n' { 'n' } else { list_escape(b) }
+        let escape: u8 = if b == '\n' { 'n' } else if dialect is .Bsd && b == '\\' { 0 } else { list_escape(b) }
         if escape != 0 {
-            list_fold(mut column, 2, limit, mut out)
+            list_fold(mut column, 2, limit, zero_folds, mut out)
             out.push_byte('\\')
             out.push_byte(escape)
         } else if b >= ' ' && b <= '~' {
-            list_fold(mut column, 1, limit, mut out)
+            list_fold(mut column, 1, limit, zero_folds, mut out)
             out.push_byte(b)
         } else {
-            list_fold(mut column, 4, limit, mut out)
+            list_fold(mut column, 4, limit, zero_folds, mut out)
             out.push_byte('\\')
             out.push_byte('0' + b / 64)
             out.push_byte('0' + b / 8 % 8)
@@ -122,6 +144,7 @@ priv fn list_records(line: [u8], mut out: std.bytes.Bytes, dialect: Dialect, lim
         }
         at += 1
     }
+    if dialect is .Bsd { list_fold(mut column, 1, limit, true, mut out) }
     out.push_byte('$')
     out.push_byte(delimiter)
 }
@@ -151,7 +174,7 @@ test "translation clears output and maps embedded newlines without cascading" {
     provide { Characters } {
         let out = std.bytes.Bytes.new()
         out.push_str("old")
-        translate("abc\nd", "ab\n", "b\na", mut out)
+        translate("abc\nd", "ab\n", "b\na", .Posix, mut out)
         assert std.bytes.eq(out, "b\ncad")
     }
 }
@@ -161,11 +184,17 @@ test "translation uses bytes in C and scalars in UTF-8" {
     translate_bytes("éê", "éê", "öō", mut out)
     assert std.bytes.eq(out, "Ŷō")
     out.clear()
-    translate_utf8("aé🙂x", "aé🙂", "語🙂a", mut out)
+    translate_utf8("aé🙂x", "aé🙂", "語🙂a", false, mut out)
     assert std.bytes.eq(out, "語🙂ax")
     out.clear()
     let line: [u8; 5] = [255, 'a', 0, 195, 195]
-    translate_utf8(line, "a", "z", mut out)
+    translate_utf8(line, "a", "z", false, mut out)
     let expected: [u8; 5] = [255, 'z', 0, 195, 195]
     assert std.bytes.eq(out, expected)
+    out.clear()
+    translate_utf8("a", "aa", "bc", false, mut out)
+    assert std.bytes.eq(out, "b")
+    out.clear()
+    translate_utf8("a", "aa", "bc", true, mut out)
+    assert std.bytes.eq(out, "c")
 }

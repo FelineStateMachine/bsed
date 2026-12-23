@@ -8,14 +8,20 @@ priv fn flush_prior(mut out: Output) needs { std.sys.Stdio, std.sys.Fs } {
 
 priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matcher: Matcher,
     mut files: Vec<Destination>, mut out: Output, mut quit: bool) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process } {
     let input = new_input()
     input.utf8 = out.utf8
     input.delimiter = out.delimiter
     input.unbuffered = opts.unbuffered
+    input.follow = opts.follow
     if opts.inplace {
-        out.sink = start_inplace(operands[0], opts.suffix, input.utf8, opts.dialect is .Gnu)
-        if out.sink < 0 { return 2 }
+        let path = if opts.follow {
+            let .Some(target) = resolve_path(operands[0], input.utf8) else { return 4 }
+            input.resolved = target.clone()
+            target
+        } else { operands[0].clone() }
+        out.sink = start_inplace(path, opts.suffix, input.utf8, opts.gnu_cli)
+        if out.sink < 0 { return if out.sink == -2 { 2 } else { 4 } }
         input.source = .File(InPlace.take_input())
         input.next = 1
     }
@@ -30,6 +36,8 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
             if !opts.inplace { flush_prior(mut out) }
             if budget {
                 std.sys.Stdio.eprintln("bsed: regular expression exceeded backtracking limit")
+            } else if opts.gnu_cli && matcher.last == 0 {
+                std.sys.Stdio.eprintln("${script_location(opts, 0)}no previous regular expression")
             } else {
                 std.sys.Stdio.eprintln("bsed: regular expression failed or no previous regular expression")
             }
@@ -51,11 +59,12 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
         if !finish_inplace(status == 0 && !input.failed) { return 2 }
         out.pending_lf = false
     }
+    if input.resolve_failed { return 4 }
     if input.failed { 2 } else if status != 0 { status } else { input.quit_code }
 }
 
 priv fn run(script: Script, opts: Options, mut matcher: Matcher, mut files: Vec<Destination>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process } {
     let out = Output { readers: [], data: std.bytes.Bytes.new(), queued: [], utf8: utf8_locale(),
         dialect: opts.dialect, delimiter: if opts.zero { 0 } else { '\n' } }
     let quit = false
@@ -66,38 +75,34 @@ priv fn run(script: Script, opts: Options, mut matcher: Matcher, mut files: Vec<
     for path in opts.files {
         let operands: Vec<str> = [path.clone()]
         let code = run_stream(script, opts, operands, mut matcher, mut files, mut out, mut quit)
-        if code == 1 || !out.data.is_empty() { return code }
+        if code == 1 || code == 4 || !out.data.is_empty() { return code }
         if code != 0 { status = code }
         if quit { break }
     }
     status
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process } {
     provide { Rx, Characters, InPlace } {
         Rx.init_locale()
         let utf8 = utf8_locale()
         let .Some(opts) = cli_options(utf8) else { return 1 }
-        if opts.info { return 0 }
-        let script = try { parse_dialect(opts.script, utf8, opts.dialect)? } catch {
-            std.Malformed { at } => {
-                std.sys.Stdio.eprintln("bsed: invalid script near offset $at")
-                return 1
-            },
-        }
-        for step in script.steps {
-            if step.command is .Translate(from, to) {
-                if !valid_translation(from, to) {
-                    std.sys.Stdio.eprintln("bsed: unequal lengths in y command")
-                    return 1
-                }
+        if opts.info { return opts.info_status }
+        let .Some(script) = parse_cli_script(opts, utf8) else { return 1 }
+        if !sandbox_allows(script, opts) { return 1 }
+        let compile_status: u8 = 1
+        let .Some(matcher) = compile_cli_regex(script, opts, utf8, mut compile_status) else { return compile_status }
+        defer free_regex()
+        if opts.debug {
+            let program = std.bytes.Bytes.new()
+            debug_program(script, mut program)
+            try { std.sys.Stdio.write_out(program)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("bsed: output: ${kind.message()}")
+                    return 2
+                },
             }
         }
-        let .Some(matcher) = compile_dialect_regex(script, opts.extended, utf8, opts.dialect) else {
-            std.sys.Stdio.eprintln("bsed: invalid regular expression or back-reference")
-            return 1
-        }
-        defer free_regex()
         let files: Vec<Destination> = []
         let status: u8 = if opts.lazy || prepare_files(script, utf8, opts.dialect, mut files) { run(script, opts, mut matcher, mut files) } else { 2 }
         if !close_destinations(files) { return 2 }

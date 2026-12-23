@@ -11,7 +11,11 @@ test: build
     sh tests/posix.sh ./bsed
     sh tests/files.sh ./bsed
     sh tests/utf8.sh ./bsed
+    sh tests/debug.sh ./bsed
     python3 tests/modes.py ./bsed
+    python3 tests/follow.py ./bsed
+    python3 tests/gnu.py ./bsed
+    python3 tests/bsd.py ./bsed
 
 # Opt-in vendor compatibility matrix (downloads pinned upstream sources).
 [positional-arguments]

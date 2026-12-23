@@ -3,7 +3,8 @@ namespace bsed
 priv extern service Rx {
     fn init_locale() = "bsed_rx_init_locale"
     fn prepare(n: u64) -> bool = "bsed_rx_prepare"
-    fn add(source: [u8], extended: bool, insensitive: bool, allow_fold: bool, bsd: bool, gnu: bool, multiline: bool) -> bool = "bsed_rx_add"
+    fn add(source: [u8], extended: bool, insensitive: bool, allow_fold: bool, bsd: bool, gnu: bool, multiline: bool) -> i32 = "bsed_rx_add"
+    fn native(captures: u64) -> bool = "bsed_rx_native"
     fn valid(index: u64, group: u64) -> bool = "bsed_rx_valid"
     fn exec(index: u64, fold: bool, line: [u8], start: u64, mut pairs: [u64]) -> i32 = "bsed_rx_exec"
     fn width(src: [u8]) -> u64 = "bsed_rx_width"
@@ -36,6 +37,9 @@ priv struct Matcher {
     utf8: bool
     dialect: Dialect = .Posix
     byte_line: bool = false
+    strict: bool = false
+    nul_lines: Vec<bool> = []
+    record_begin: u64 = 0
     programs: Vec<Option<Bre>>
 }
 
@@ -43,17 +47,11 @@ priv struct Matcher {
 // closing ] of a nested character class, equivalence or collating element.
 priv fn gnu_bracket_end(src: [u8], mut at: u64) -> bool {
     if at < src.len() && src[at] == '^' { at += 1 }
-    let first = at
-    let non_colon = false
     if at < src.len() && src[at] == ']' { at += 1 }
     while at < src.len() {
         let c = src[at]
         at += 1
-        if c == ']' {
-            // GNU diagnoses [:name:] when the outer brackets were omitted.
-            return !(non_colon && at >= first + 4 && src[first] == ':' && src[at - 2] == ':')
-        }
-        if c != ':' { non_colon = true }
+        if c == ']' { return true }
         if c == '[' && at < src.len() {
             let mark = src[at]
             if mark == '.' || mark == ':' || mark == '=' {
@@ -67,9 +65,27 @@ priv fn gnu_bracket_end(src: [u8], mut at: u64) -> bool {
     false
 }
 
+priv fn regex_error_message(code: u8) -> str {
+    if code == 2 { return "Invalid back reference" }
+    if code == 3 { return "Unmatched [, [^, [:, [., or [=" }
+    if code == 4 { return "Unmatched ( or \\(" }
+    if code == 5 { return "Unmatched \\{" }
+    if code == 6 { return "Invalid content of \\{\\}" }
+    if code == 7 { return "Invalid range end" }
+    if code == 8 { return "Memory exhausted" }
+    if code == 9 { return "Invalid preceding regular expression" }
+    if code == 10 { return "Regular expression too big" }
+    if code == 11 { return "Unmatched ) or \\)" }
+    if code == 12 { return "Trailing backslash" }
+    if code == 13 { return "character class syntax is [[:space:]], not [:space:]" }
+    if code == 14 { return "Invalid character class name" }
+    if code == 1 { return "Invalid regular expression" }
+    ""
+}
+
 // TRE's enhanced syntax differs from GNU even for BREs. Normalize after
 // script escapes are decoded, but before compiling either matching path.
-priv fn gnu_tre_pattern(src: [u8], extended: bool, mut multiline: bool) -> Vec<u8> {
+priv fn gnu_tre_pattern(src: [u8], extended: bool, mut multiline: bool, mut problem: CompileProblem) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(src.len())
     let at: u64 = 0
     let needs_newline = false
@@ -87,6 +103,7 @@ priv fn gnu_tre_pattern(src: [u8], extended: bool, mut multiline: bool) -> Vec<u
         at += 1
         let op = quoted != extended
         let bar = op && c == '|'
+        let can_repeat = !branch_start && begin > 0 && src[begin - 1] != '^' && src[begin - 1] != '$'
         // TRE rejects empty alternatives. A zero count adds no capture.
         if branch_start && (bar || (after_bar && op && c == ')')) {
             if extended { out.push_str(".{0}") } else { out.push_str(".\\{0\\}") }
@@ -111,7 +128,20 @@ priv fn gnu_tre_pattern(src: [u8], extended: bool, mut multiline: bool) -> Vec<u
             needs_newline = true
         }
         if !quoted && c == '[' {
-            if !gnu_bracket_end(src, mut at) { return [] }
+            let first = if at < src.len() && src[at] == '^' { at + 1 } else { at }
+            if !gnu_bracket_end(src, mut at) { problem.message = regex_error_message(3); return [] }
+            if at >= first + 4 && src[first] == ':' && src[at - 2] == ':' {
+                let bare_name = false
+                for b in src[first + 1..at - 2] {
+                    if b == '-' || b == '[' { bare_name = false; break }
+                    if b != ':' { bare_name = true }
+                }
+                if bare_name {
+                    problem.message = regex_error_message(13)
+                    problem.fatal = true
+                    return []
+                }
+            }
         } else if quoted && (c == '`' || c == '\'') {
             out.push_byte(if c == '`' { '^' } else { '$' })
             continue
@@ -121,9 +151,33 @@ priv fn gnu_tre_pattern(src: [u8], extended: bool, mut multiline: bool) -> Vec<u
             out.push_byte(c)
             continue
         } else if op && c == '{' {
-            out.push_bytes(src[begin..at])
-            if at < src.len() && src[at] == ',' { out.push_byte('0') }
-            else if at == src.len() || !digit(src[at]) { return [] }
+            // Consume the interval as one operator. In particular Darwin
+            // diagnoses an unescaped BRE close as bad content, not a missing
+            // close. GNU also permits omitted lower bounds.
+            let bound = at
+            let comma = false
+            while at < src.len() {
+                if !comma && src[at] == ',' { comma = true }
+                else if !digit(src[at]) { break }
+                at += 1
+            }
+            let end = at
+            if at == src.len() || (!extended && src[at] == '}') {
+                problem.message = regex_error_message(5)
+                return []
+            }
+            if !extended && src[at] == '\\' { at += 1 }
+            if at >= src.len() || src[at] != '}' || end == bound {
+                problem.message = regex_error_message(6)
+                return []
+            }
+            at += 1
+            // A count of exactly one is the identity. Removing it allows a
+            // following repetition to bind to the original atom on TRE.
+            if can_repeat && end == bound + 1 && src[bound] == '1' { continue }
+            out.push_bytes(src[begin..bound])
+            if src[bound] == ',' { out.push_byte('0') }
+            out.push_bytes(src[bound..at])
             continue
         }
         out.push_bytes(src[begin..at])
@@ -142,21 +196,63 @@ priv fn compile_regex(script: Script, extended: bool, utf8: bool) -> Option<Matc
 }
 
 priv fn compile_dialect_regex(script: Script, extended: bool, utf8: bool, dialect: Dialect) -> Option<Matcher> needs { Rx } {
+    let error = CompileProblem {}
+    compile_patterns(script, extended, utf8, dialect, false, false, false, mut error)
+}
+
+priv struct CompileProblem {
+    at: u64 = 0
+    message: str = "Invalid regular expression"
+    fatal: bool = false
+}
+
+priv fn compile_cli_regex(script: Script, opts: Options, utf8: bool, mut status: u8) -> Option<Matcher> needs { Rx, std.sys.Stdio } {
+    let error = CompileProblem {}
+    let strict = opts.gnu_cli && opts.dialect is .Posix
+    let matcher = compile_patterns(script, opts.extended, utf8, opts.dialect, strict, opts.zero, opts.raw_script, mut error)
+    if matcher is .None {
+        if error.fatal {
+            status = 4
+            std.sys.Stdio.eprintln("sed: ${error.message}")
+        } else if opts.gnu_cli { std.sys.Stdio.eprintln("${script_location(opts, error.at)}${error.message}") }
+        else { std.sys.Stdio.eprintln("bsed: invalid regular expression or back-reference") }
+    }
+    matcher
+}
+
+priv fn compile_patterns(script: Script, extended: bool, utf8: bool, dialect: Dialect,
+    strict: bool, zero: bool, raw_script: bool, mut error: CompileProblem) -> Option<Matcher> needs { Rx } {
     let programs: Vec<Option<Bre>> = []
+    let nul_lines: Vec<bool> = []
     if !Rx.prepare(script.expressions.len()) { return .None }
     let allow_fold = for step in script.steps {
         if !(dialect is .Bsd) && step.command is .Substitute(sub) && sub.reuse_insensitive { break true }
     } else { false }
     for expr in script.expressions {
-        let source = script_bytes(expr.source, utf8)
+        let source = script_bytes(expr.source, utf8 && !raw_script)
+        if strict {
+            source = try { gnu_escapes(source, .Pattern, true)? } catch {
+                std.Malformed { .. } => { error.at = expr.at; free_regex(); return .None },
+            }
+        }
         let multiline = expr.multiline
-        if std.os.macos() && dialect is .Gnu { source = gnu_tre_pattern(source, extended, mut multiline) }
-        if !Rx.add(source, extended, expr.insensitive, allow_fold, dialect is .Bsd, dialect is .Gnu, multiline) {
+        if std.os.macos() && dialect is .Gnu { source = gnu_tre_pattern(source, extended, mut multiline, mut error) }
+        nul_lines.push(multiline && zero)
+        let code = Rx.add(source, extended, expr.insensitive, allow_fold, dialect is .Bsd || strict, dialect is .Gnu, multiline && !zero)
+        if code == 10 && dialect is .Gnu && !expr.insensitive && !expr.multiline {
+            if compile_bre(source, extended, true) is .Some(program) && Rx.native(program.captures) {
+                programs.push(.Some(move program))
+                continue
+            }
+        }
+        if code != 0 {
+            if !source.is_empty() { error.message = regex_error_message(code.to_u8()) }
+            error.at = expr.at
             free_regex()
             return .None
         }
-        if std.os.macos() && !extended && !expr.insensitive && !expr.multiline {
-            programs.push(compile_bre(source))
+        if std.os.macos() && !strict && !expr.insensitive && !expr.multiline && (!extended || dialect is .Gnu) {
+            programs.push(compile_bre(source, extended))
         } else {
             programs.push(.None)
         }
@@ -164,13 +260,16 @@ priv fn compile_dialect_regex(script: Script, extended: bool, utf8: bool, dialec
     // Empty REs are resolved and checked at execution time.
     for step in script.steps {
         if step.command is .Substitute(sub) {
-            if sub.regex != 0 && !Rx.valid(sub.regex, last_group(sub.replacement)) {
+            let group = last_group(sub.replacement)
+            if !strict && sub.regex != 0 && !Rx.valid(sub.regex, group) {
+                error.at = script.expressions[sub.regex - 1].at
+                error.message = "invalid reference \\$group on 's' command's RHS"
                 free_regex()
                 return .None
             }
         }
     }
-    .Some(Matcher { programs, utf8, dialect })
+    .Some(Matcher { programs, utf8, dialect, strict, nul_lines })
 }
 
 priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: u64, mut pairs: [u64]) -> i32 needs { Rx } {
@@ -190,6 +289,24 @@ priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: 
         if matcher.byte_line {
             if !Rx.valid(id, pairs.len() / 2 - 1) { return -1 }
             return exec_bre(program, line, start, mut pairs)
+        }
+    }
+    if matcher.nul_lines[id - 1] {
+        // GNU -z M searches each NUL-separated record independently. Keep
+        // the record base for a subsequent global search in the same record.
+        if start == 0 { matcher.record_begin = 0 }
+        let at = start
+        loop {
+            if at > 0 && line[at - 1] == 0 { matcher.record_begin = at }
+            let base = matcher.record_begin
+            let end = line.find_byte(at, line.len(), 0)
+            let status = Rx.exec(id, local_fold, line[base..end], at - base, mut pairs)
+            if status == 1 {
+                for offset in mut pairs { offset += base }
+                return 1
+            }
+            if status < 0 || end == line.len() { return status }
+            at = end + 1
         }
     }
     Rx.exec(id, local_fold, line, start, mut pairs)
@@ -272,6 +389,11 @@ priv fn substitute(mut matcher: Matcher, sub: Sub, line: [u8], mut out: std.byte
     out.clear()
     let pairs: [u64; 20] = [0; 20]
     let slots = 2 * (1 + last_group(sub.replacement))
+    if matcher.strict {
+        // GNU --posix expands a nonexistent group to the empty string.
+        let id = if sub.regex == 0 { matcher.last } else { sub.regex }
+        while slots > 2 && !Rx.valid(id, slots / 2 - 1) { slots -= 2 }
+    }
     let start: u64 = 0
     let copied: u64 = 0
     let occurrence: u64 = 0

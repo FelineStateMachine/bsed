@@ -13,6 +13,10 @@ priv struct Input {
     source: Source = .Closed
     next: u64 = 0
     current: u64 = 0
+    follow: bool = false
+    resolve_failed: bool = false
+    resolved: str = ""
+    current_path: str = ""
     buffer: std.bytes.Bytes
     at: u64 = 0
     terminated: bool = false
@@ -58,7 +62,8 @@ priv fn close_input(mut input: Input) needs { std.sys.Fs, std.sys.Stdio, std.os.
 // Refill only when all buffered bytes are consumed. Never cross an operand
 // boundary in the middle of an unterminated line.
 priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
-    needs { std.sys.Fs, std.sys.Stdio } {
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace } {
+    if input.resolve_failed { return false }
     input.buffer.clear()
     input.at = 0
     let operands = if files.len() == 0 { 1 } else { files.len() }
@@ -71,9 +76,18 @@ priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
         try {
             if input.source is .Closed {
                 if path == "-" {
+                    input.resolved = "-"
                     input.source = .Stdin
                 } else {
-                    let fd = std.sys.Fs.open_os(os_path(path, input.utf8), .Read)?
+                    if input.follow {
+                        let .Some(target) = resolve_path(path, input.utf8) else {
+                            input.resolve_failed = true
+                            return false
+                        }
+                        input.resolved = target
+                    }
+                    let name = if input.follow { input.resolved } else { path }
+                    let fd = std.sys.Fs.open_os(os_path(name, input.utf8), .Read)?
                     input.source = .File(std.os.into_raw(move fd))
                 }
             }
@@ -97,12 +111,12 @@ priv fn refill(mut input: Input, files: Vec<str>, partial: bool) -> bool
     }
 }
 
-priv fn is_last(mut input: Input, files: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+priv fn is_last(mut input: Input, files: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace } {
     input.at == input.buffer.len() && !refill(mut input, files, false)
 }
 
 priv fn read_line(mut input: Input, files: Vec<str>, mut data: std.bytes.Bytes) -> bool
-    needs { std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace } {
     data.clear()
     input.terminated = false
     while input.at < input.buffer.len() || refill(mut input, files, !data.is_empty()) {
@@ -117,13 +131,15 @@ priv fn read_line(mut input: Input, files: Vec<str>, mut data: std.bytes.Bytes) 
         }
     }
     if !input.terminated && data.is_empty() { return false }
+    // A later $ probe can open the next file before F is executed.
+    if input.follow && input.current != input.next { input.current_path = input.resolved.clone() }
     input.current = input.next
     input.number += 1
     true
 }
 
 test "lookahead skips empty files without joining or consuming lines" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         std.sys.write_text("a", "a")?
         std.sys.write_text("empty", "")?
         std.sys.write_text("b", "\nb\r\n")?
@@ -147,7 +163,7 @@ test "lookahead skips empty files without joining or consuming lines" {
 }
 
 test "read through missing operands and keep a long unterminated line" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         let line = std.bytes.Bytes.zeroed(200000)
         std.sys.Fs.write("long", line.into_vec())?
         let files: Vec<str> = ["missing", "long"]
@@ -160,7 +176,7 @@ test "read through missing operands and keep a long unterminated line" {
 }
 
 test "C locale opens raw byte names without confusing them with UTF-8" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         std.sys.Fs.write_os(std.path.OsPath.from_bytes([255]), [254, '\n'])?
         std.sys.write_text("ÿ", "other")?
         let files: Vec<str> = ["ÿ", "Ã¿"]

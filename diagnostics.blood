@@ -1,0 +1,137 @@
+namespace bsed
+
+// Structured reasons raised by the script compiler. The parser records the
+// failing construct and consumed byte position; only this module knows how to
+// turn that into the GNU diagnostic wording.
+@derive(Copy)
+priv enum ParseErrorKind {
+    Generic
+    EmptyModifiers
+    RecursiveEscape
+    MultibyteDelimiter
+    UnterminatedAddressRegex
+    UnterminatedSubstitute
+    UnterminatedTranslate
+    MultiplePrintOption
+    MultipleGlobalOption
+    ZeroNumberOption
+    MultipleNumberOption
+    UnknownSubstituteOption
+    BadStepAddress
+    MultipleBang
+    UnknownCommand(u8)
+    OneAddress
+    CommentAddress
+    UnexpectedCloseBrace
+    UnmatchedOpenBrace
+    CloseBraceAddress
+    NewerVersion
+    ExtraCharacters
+    ExpectedBackslash
+    ColonAddress
+    ColonLacksLabel
+    MissingFilename
+    LineAddressZero
+    UnexpectedComma
+    TranslateLength
+    IncompleteCommand
+    MissingCommand
+    DuplicateLabel
+}
+
+@derive(Copy)
+priv struct ParseFailure {
+    at: u64
+    kind: ParseErrorKind
+}
+
+priv fn ascii_text(b: u8) -> str {
+    let s = ""
+    std.text.push_scalar(mut s, b.to_u32())
+    s
+}
+
+priv fn parse_reason(kind: ParseErrorKind) -> str {
+    match kind {
+        .EmptyModifiers => "cannot specify modifiers on empty regexp",
+        .RecursiveEscape => "recursive escaping after \\c not allowed",
+        .MultibyteDelimiter => "delimiter character is not a single-byte character",
+        .Generic => "invalid script",
+        .UnterminatedAddressRegex => "unterminated address regex",
+        .UnterminatedSubstitute => "unterminated 's' command",
+        .UnterminatedTranslate => "unterminated 'y' command",
+        .MultiplePrintOption => "multiple 'p' options to 's' command",
+        .MultipleGlobalOption => "multiple 'g' options to 's' command",
+        .ZeroNumberOption => "number option to 's' command may not be zero",
+        .MultipleNumberOption => "multiple number options to 's' command",
+        .UnknownSubstituteOption => "unknown option to 's'",
+        .BadStepAddress => "invalid usage of +N or ~N as first address",
+        .MultipleBang => "multiple '!'s",
+        .UnknownCommand(b) => "unknown command: '${ascii_text(b)}'",
+        .OneAddress => "command only uses one address",
+        .CommentAddress => "comments don't accept any addresses",
+        .UnexpectedCloseBrace => "unexpected '}'",
+        .UnmatchedOpenBrace => "unmatched '{'",
+        .CloseBraceAddress => "'}' doesn't want any addresses",
+        .NewerVersion => "expected newer version of sed",
+        .ExtraCharacters => "extra characters after command",
+        .ExpectedBackslash => "expected \\ after 'a', 'c' or 'i'",
+        .ColonAddress => ": doesn't want any addresses",
+        .ColonLacksLabel => "\":\" lacks a label",
+        .MissingFilename => "missing filename in r/R/w/W commands",
+        .LineAddressZero => "invalid usage of line address 0",
+        .UnexpectedComma => "unexpected ','",
+        .TranslateLength => "'y' command strings have different lengths",
+        .IncompleteCommand => "incomplete command",
+        .MissingCommand => "missing command",
+        .DuplicateLabel => "duplicate label",
+    }
+}
+
+test "diagnostic wording covers GNU parser reasons" {
+    assert parse_reason(.UnterminatedAddressRegex) == "unterminated address regex"
+    assert parse_reason(.UnknownCommand('Q')) == "unknown command: 'Q'"
+    assert parse_reason(.ExpectedBackslash) == "expected \\ after 'a', 'c' or 'i'"
+    assert parse_reason(.ColonLacksLabel) == "\":\" lacks a label"
+    assert parse_reason(.TranslateLength) == "'y' command strings have different lengths"
+}
+
+test "CLI parser emits GNU single-expression diagnostics" {
+    provide { std.sys.Stdio.Capture } {
+        let first = Options { quiet: false, extended: false, script: "s/./x/pp", files: [], dialect: .Gnu }
+        assert parse_cli_script(first, true) is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with(
+            "sed: -e expression #1, char 8: multiple 'p' options to 's' command\n")
+        let second = Options { quiet: false, extended: false, script: "1}", files: [], dialect: .Gnu }
+        assert parse_cli_script(second, true) is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with(
+            "sed: -e expression #1, char 2: unexpected '}'\n")
+        let third = Options { quiet: false, extended: false, script: "y/a/bb/", files: [], dialect: .Gnu }
+        assert parse_cli_script(third, true) is .None
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with(
+            "sed: -e expression #1, char 7: 'y' command strings have different lengths\n")
+    }
+}
+
+test "CLI parser keeps generic POSIX parse diagnostics" {
+    provide { std.sys.Stdio.Capture } {
+        let opts = Options { quiet: false, extended: false, script: "l11", files: [], dialect: .Posix }
+        assert parse_cli_script(opts, true) is .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "bsed: invalid script near offset 2\n"
+    }
+}
+
+// GNU --posix is not the default POSIX.1-2024 dialect. Keep its portability
+// warnings alongside parser state so even a later malformed field reports them.
+priv struct ParseContext {
+    strict: bool = false
+    raw_script: bool = false
+    sources: Vec<ScriptSource> = []
+    warnings: Vec<u8> = []
+}
+
+priv fn emit_warnings(ctx: ParseContext) needs { std.sys.Stdio } {
+    for b in ctx.warnings {
+        std.sys.Stdio.eprintln("sed: warning: using \"\\${ascii_text(b)}\" in the 's' command is not portable")
+    }
+}

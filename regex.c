@@ -6,15 +6,19 @@
 #include <string.h>
 #include <wchar.h>
 #include <wctype.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 // One compiled script per CLI invocation. Only successful regcomp calls own
 // resources. Execution state and empty RE reuse are managed by Blood.
 typedef struct {
     regex_t re, folded;
-    bool insensitive, has_folded;
+    bool insensitive, has_folded, native;
 #ifdef __APPLE__
+    locale_t byte_locale;
     char word_op;
-    bool backrefs;
+    bool backrefs, gnu, end_anchor;
     struct Variant *variants;
 #endif
 } Expression;
@@ -50,6 +54,28 @@ static int word_assertion(char op, const char *line, size_t len, size_t start, u
         if (!width) return 0;
         pos += width;
         before = after;
+    }
+}
+
+// Darwin returns REG_ILLSEQ for an otherwise searchable line containing
+// malformed UTF-8. In GNU mode an invalid byte is not a character (even
+// '.' skips it). Try successive valid runs without inventing new anchors.
+static int valid_runs(regex_t *re, const char *line, size_t len, size_t start,
+                      size_t count, regmatch_t *match) {
+    size_t from = start;
+    for (;;) {
+        mbstate_t state = {0};
+        size_t to = from;
+        while (to < len) {
+            size_t width = mbrlen(line + to, len - to, &state);
+            if (width > len - to) break;
+            to += width ? width : 1;
+        }
+        int flags = REG_STARTEND | (from ? REG_NOTBOL : 0) | (to < len ? REG_NOTEOL : 0);
+        match[0] = (regmatch_t){from, to};
+        int result = regexec(re, line, count, match, flags);
+        if (result != REG_NOMATCH || to == len) return result;
+        from = to + 1;
     }
 }
 
@@ -192,9 +218,11 @@ void bsed_rx_free(void) {
 #endif
     while (count) {
         Expression *expr = &table[--count];
+        if (expr->native) continue;
         regfree(&expr->re);
         if (expr->has_folded) regfree(&expr->folded);
 #ifdef __APPLE__
+        if (expr->byte_locale) freelocale(expr->byte_locale);
         while (expr->variants) {
             Variant *v = expr->variants;
             expr->variants = v->next;
@@ -218,11 +246,11 @@ bool bsed_rx_prepare(uint64_t n) {
     return true;
 }
 
-bool bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, bool allow_fold,
+int32_t bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, bool allow_fold,
                  bool bsd, bool gnu, bool multiline) {
-    if (count >= capacity || !len || len == SIZE_MAX || memchr(src, 0, len)) return false;
+    if (count >= capacity || !len || len == SIZE_MAX || memchr(src, 0, len)) return 1;
     char *pattern = malloc(len + 1);
-    if (!pattern) return false;
+    if (!pattern) return 8;
     memcpy(pattern, src, len);
     pattern[len] = 0;
     // LF inside pattern space is ordinary unless GNU M was requested.
@@ -236,6 +264,10 @@ bool bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, b
 #endif
     Expression *expr = &table[count];
 #ifdef __APPLE__
+    expr->gnu = gnu;
+    // Darwin TRE treats embedded NUL as the end of a string even with
+    // REG_STARTEND. GNU's standalone end assertion uses the buffer length.
+    expr->end_anchor = gnu && !multiline && len == 1 && pattern[0] == '$';
     if (gnu && len == 2 && pattern[0] == '\\' && strchr("bB<>", pattern[1]))
         expr->word_op = pattern[1];
     // A bracket expression can give a false positive; either matcher works there.
@@ -253,6 +285,26 @@ bool bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, b
     (void)gnu;
 #endif
     int status = regcomp(&expr->re, pattern, flags);
+#ifdef __APPLE__
+    // A malformed byte in a GNU regex is a literal byte, not an invalid
+    // script. Fall back only for that expression, not the whole process.
+    locale_t saved = NULL;
+    if (gnu && status == REG_ILLSEQ) {
+        locale_t bytes = newlocale(LC_CTYPE_MASK, "C", NULL);
+        if (bytes) {
+            // Darwin regcomp_l itself consults the thread locale for decoding.
+            saved = uselocale(bytes);
+            if (saved) status = regcomp(&expr->re, pattern, flags);
+            if (status) {
+                if (saved) uselocale(saved);
+                saved = NULL;
+                freelocale(bytes);
+            } else {
+                expr->byte_locale = bytes;
+            }
+        }
+    }
+#endif
     if (!status) {
         expr->insensitive = insensitive;
         count++;
@@ -266,9 +318,37 @@ bool bsed_rx_add(const char *src, size_t len, bool extended, bool insensitive, b
     if (!bsd && !status && !add_variants(expr, pattern, len, flags)) status = REG_ESPACE;
     if (!bsd && !status && expr->has_folded && !add_variants(expr, pattern, len, flags | REG_ICASE))
         status = REG_ESPACE;
+    if (saved) uselocale(saved);
 #endif
     free(pattern);
-    return !status;
+    // Map native regcomp errors without parsing a second, subtly different
+    // regex dialect. These small codes are private to regex_error_message.
+    switch (status) {
+    case 0: return 0;
+    case REG_ESUBREG: return 2;
+    case REG_EBRACK: return 3;
+    case REG_EPAREN: return 4;
+    case REG_EBRACE: return 5;
+    case REG_BADBR: return 6;
+    case REG_ERANGE: return 7;
+    case REG_ESPACE: return 8;
+    case REG_BADRPT: return 9;
+#ifdef REG_BADMAX
+    case REG_BADMAX: return 10;
+#endif
+    case REG_EESCAPE: return 12;
+    case REG_ECTYPE: return 14;
+    default: return 1;
+    }
+}
+
+// Preserve the shared RE numbering for a Blood-only matcher. Never pass
+// one of these entries to regexec or regfree: there is no libc program.
+bool bsed_rx_native(uint64_t captures) {
+    if (count >= capacity || captures > 9) return false;
+    table[count].native = true;
+    table[count++].re.re_nsub = captures;
+    return true;
 }
 
 bool bsed_rx_valid(uint64_t index, uint64_t group) {
@@ -277,7 +357,7 @@ bool bsed_rx_valid(uint64_t index, uint64_t group) {
 
 // One pair per requested capture, starting with the whole match. Keep offsets
 // absolute even on repeated searches: no terminating NUL or line copy needed.
-int32_t bsed_rx_exec(uint64_t index, bool fold, const char *line, size_t len, uint64_t start,
+static int32_t exec_expression(uint64_t index, bool fold, const char *line, size_t len, uint64_t start,
                      uint64_t *pairs, size_t slots) {
     size_t n = slots / 2;
     if (!n || n > 10 || !bsed_rx_valid(index, n - 1) || start > len ||
@@ -285,12 +365,17 @@ int32_t bsed_rx_exec(uint64_t index, bool fold, const char *line, size_t len, ui
     regmatch_t m[10];
     int flags = REG_STARTEND | (start ? REG_NOTBOL : 0);
     Expression *expr = &table[index - 1];
+    if (expr->native) return -1;
     if (fold && !expr->insensitive && !expr->has_folded) return -1;
     regex_t *re = fold && expr->has_folded ? &expr->folded : &expr->re;
     bool found = false;
 #ifdef __APPLE__
     // start > 0 only continues a substitution on the same immutable line.
     if (!start && wide) clear_wide();
+    if (expr->end_anchor) {
+        pairs[0] = pairs[1] = len;
+        return 1;
+    }
     if (expr->word_op) return word_assertion(expr->word_op, line, len, start, pairs);
     bool insensitive = fold || expr->insensitive;
     Variant *variant = expr->variants;
@@ -304,6 +389,10 @@ int32_t bsed_rx_exec(uint64_t index, bool fold, const char *line, size_t len, ui
         else
 #endif
             status = regexec(re, len ? line : "", n, trial, flags);
+#ifdef __APPLE__
+        if (status == REG_ILLSEQ && expr->gnu && MB_CUR_MAX > 1)
+            status = valid_runs(re, line, len, start, n, trial);
+#endif
         if (status && status != REG_NOMATCH) return -1;
         if (!status && (!found || trial[0].rm_so < m[0].rm_so ||
             (trial[0].rm_so == m[0].rm_so && trial[0].rm_eo > m[0].rm_eo))) {
@@ -331,6 +420,20 @@ int32_t bsed_rx_exec(uint64_t index, bool fold, const char *line, size_t len, ui
         pairs[2*i + 1] = m[i].rm_eo;
     }
     return 1;
+}
+
+int32_t bsed_rx_exec(uint64_t index, bool fold, const char *line, size_t len, uint64_t start,
+                     uint64_t *pairs, size_t slots) {
+#ifdef __APPLE__
+    if (index && index <= count && table[index - 1].byte_locale) {
+        locale_t saved = uselocale(table[index - 1].byte_locale);
+        if (!saved) return -1;
+        int32_t result = exec_expression(index, fold, line, len, start, pairs, slots);
+        uselocale(saved);
+        return result;
+    }
+#endif
+    return exec_expression(index, fold, line, len, start, pairs, slots);
 }
 
 uint64_t bsed_rx_width(const char *src, size_t len) {
