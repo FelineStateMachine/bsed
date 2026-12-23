@@ -39,6 +39,28 @@ priv struct Sub {
     write: str = ""
 }
 
+@derive(Copy, Eq, Ord)
+priv struct UnitMap {
+    from: u32
+    to: u32
+}
+
+priv enum TranslationMap {
+    Bytes([u8; 256])
+    Units(Vec<UnitMap>)
+}
+
+priv struct Translation {
+    from: str
+    to: str
+    map: TranslationMap
+}
+
+priv struct TranslationParts {
+    from: str
+    to: str
+}
+
 priv enum Command {
     Print
     Delete
@@ -59,7 +81,7 @@ priv enum Command {
     NextAppend
     LineNumber
     List(Option<u64>)
-    Translate(str, str)
+    Translate(u64)
     Append(Vec<u8>)
     Insert(Vec<u8>)
     Change(Vec<u8>)
@@ -88,4 +110,5 @@ priv struct Step {
 priv struct Script {
     steps: Vec<Step>
     expressions: Vec<Expression>
+    translations: Vec<Translation> = []
 }

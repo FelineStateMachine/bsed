@@ -187,13 +187,8 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                     write_selected(path, bytes[..end], end < bytes.len() || pattern.terminated, mut out, opts.lazy, mut files)?
                 },
                 .Write(path) => write_selected(path, pattern.data, pattern.terminated, mut out, opts.lazy, mut files)?,
-                .Translate(from, to) => {
-                    if opts.raw_script {
-                        scratch.clear()
-                        translate_utf8(pattern.data, decode_bytes(from), decode_bytes(to), false, mut scratch)
-                    } else {
-                        translate(pattern.data, from, to, opts.dialect, mut scratch)
-                    }
+                .Translate(index) => {
+                    apply_translation(script.translations[index], pattern.data, mut scratch)
                     std.mem.swap(mut pattern.data, mut scratch)
                     if opts.debug { debug_trace_space(opts, mut out, "PATTERN: ", pattern.data.view_of())? }
                 },

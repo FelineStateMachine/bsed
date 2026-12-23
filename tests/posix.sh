@@ -192,6 +192,7 @@ check translate 'abba\n' 'baab\n' 'y/ab/ba/'
 check translate-delim 'a:b\n' 'x:y\n' 'y:a\:b:x\:y:'
 check translate-backslash 'a\\b\n' 'a/b\n' 'y|\\|/|'
 check translate-newline 'a:b\nc\n' 'a\nb:c\n' 'N;y/:\n/\n:/'
+check translate-duplicate 'a\n' 'c\n' 'y/aa/bc/'
 check list-empty '\n' '$\n' -n l
 check list-backslash '\\\n' '\\\\$\n' -n l
 check list-controls '\a\b\f\r\t\v\n' '\\a\\b\\f\\r\\t\\v$\n' -n l

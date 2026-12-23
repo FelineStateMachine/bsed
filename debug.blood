@@ -81,7 +81,10 @@ priv fn debug_function(script: Script, command: Command, mut out: std.bytes.Byte
     if simple != 0 { out.push_byte(simple); return }
     match command {
         .Substitute(sub) => debug_sub(script, sub, mut out),
-        .Translate(from, to) => { out.push_str("y/"); out.push_str(from); out.push_byte('/'); out.push_str(to); out.push_byte('/') },
+        .Translate(index) => {
+            let translation = script.translations[index]
+            out.push_str("y/"); out.push_str(translation.from); out.push_byte('/'); out.push_str(translation.to); out.push_byte('/')
+        },
         .Evaluate(cmd) => {
             out.push_byte('e')
             if cmd is .Some(text) { out.push_byte(' '); out.push_bytes(text) }

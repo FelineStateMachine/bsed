@@ -282,11 +282,11 @@ priv fn text_command(text: str, mut at: u64, op: u8, utf8: bool, dialect: Dialec
     if op == 'a' { payload.push('\n'); .Append(payload) } else if op == 'i' { .Insert(payload) } else { .Change(payload) }
 }
 
-priv fn translation(text: str, mut at: u64, utf8: bool, dialect: Dialect) -> Command fails { std.Malformed, ParseFailure } {
+priv fn translation(text: str, mut at: u64, utf8: bool, dialect: Dialect) -> TranslationParts fails { std.Malformed, ParseFailure } {
     let sep = delimiter(text, mut at, utf8, dialect)?
     let from = field(text, mut at, sep, .Translation, utf8, dialect)?
     let to = field(text, mut at, sep, .Translation, utf8, dialect)?
-    .Translate(from, to)
+    TranslationParts { from, to }
 }
 
 test "bracket backslashes are literal and do not hide nested syntax" {
@@ -325,8 +325,9 @@ test "GNU escapes normalize after delimiter scanning and preserve regex and case
     assert script.expressions[1].source == "[[]"
     let .Substitute(sub) = script.steps[0].command else { assert false; return }
     assert std.bytes.eq(sub.replacement, r#"\U&\E\l\1\u\0\L\&\\"#)
-    let .Translate(from, to) = script.steps[2].command else { assert false; return }
-    assert from == "abc" && to == "de\x0c"
+    let .Translate(index) = script.steps[2].command else { assert false; return }
+    let translated = script.translations[index]
+    assert translated.from == "abc" && translated.to == "de\x0c"
 }
 
 test "GNU numeric escapes produce raw bytes independent of script encoding" {
@@ -345,8 +346,8 @@ test "GNU control escapes support recursive backslash and end-of-field" {
     assert std.bytes.eq(sub.replacement, one)
     let .Substitute(tail) = script.steps[1].command else { assert false; return }
     assert std.bytes.eq(tail.replacement, r#"\"#)
-    let .Translate(_, to) = script.steps[2].command else { assert false; return }
-    assert to == ";"
+    let .Translate(index) = script.steps[2].command else { assert false; return }
+    assert script.translations[index].to == ";"
     assert gnu_escapes(r#"\c"#, .Translation)?.is_empty()
     for text in [r#"s/b/\c\d/"#, r#"s/\c\d/x/"#, r#"y/a/\c\d/"#, r#"a foo\c\d"#] {
         let parsed: Option<Script> = try parse_dialect(text, true, .Gnu)

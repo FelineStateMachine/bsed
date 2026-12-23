@@ -263,6 +263,7 @@ priv fn parse_program(text: str, utf8: bool, dialect: Dialect, mut ctx: ParseCon
     let gnu = dialect is .Gnu
     let posix = dialect is .Posix
     let expressions: Vec<Expression> = []
+    let translations: Vec<Translation> = []
     let steps: Vec<Step> = []
     let groups: Vec<u64> = []
     let jumps: Vec<Jump> = []
@@ -383,19 +384,18 @@ priv fn parse_program(text: str, utf8: bool, dialect: Dialect, mut ctx: ParseCon
                 },
                 's' => substitution(text, mut at, mut expressions, utf8, dialect, mut ctx, mut step_at)?,
                 'y' => {
-                    let translated = try { translation(text, mut at, utf8, dialect)? } catch {
+                    let parts = try { translation(text, mut at, utf8, dialect)? } catch {
                         ParseFailure { at: bad, kind } => fail ParseFailure { at: bad, kind },
                         std.Malformed { at: bad } => fail ParseFailure { at: bad, kind: .UnterminatedTranslate },
                     }
-                    if translated is .Translate(from, to) {
-                        let valid = if ctx.raw_script {
-                            unit_count(decode_bytes(from)) == unit_count(decode_bytes(to))
-                        } else { valid_translation(from, to) }
-                        if !valid {
-                            fail ParseFailure { at, kind: .TranslateLength }
-                        }
+                    let valid = if ctx.raw_script {
+                        unit_count(decode_bytes(parts.from)) == unit_count(decode_bytes(parts.to))
+                    } else { valid_translation(parts.from, parts.to) }
+                    if !valid {
+                        fail ParseFailure { at, kind: .TranslateLength }
                     }
-                    translated
+                    translations.push(compile_translation(move parts, utf8, ctx.raw_script, dialect))
+                    .Translate(translations.len() - 1)
                 },
                 'r' if before_first => .ReadFirst(file_arg(text, mut at, ctx.raw_script)?),
                 'r' => .Read(file_arg(text, mut at, ctx.raw_script)?),
@@ -482,7 +482,7 @@ priv fn parse_program(text: str, utf8: bool, dialect: Dialect, mut ctx: ParseCon
             steps[jump.pc].command = .Test(target)
         }
     }
-    Script { steps, expressions }
+    Script { steps, expressions, translations }
 }
 
 priv fn parse(text: str) -> Option<Script> {
@@ -572,9 +572,10 @@ test "multibyte delimiters and deferred replacement expansion" {
     assert script.expressions[0].source == "\\(é\\)🥚"
     let .Substitute(sub) = script.steps[0].command else { assert false; return }
     assert std.bytes.eq(sub.replacement, "&\\&\\1\\\\\n🥚")
-    let .Translate(from, to) = script.steps[1].command else { assert false; return }
-    assert from == "é\n§\\" && to == "aβXY"
-    assert valid_translation(from, to)
+    let .Translate(index) = script.steps[1].command else { assert false; return }
+    let translated = script.translations[index]
+    assert translated.from == "é\n§\\" && translated.to == "aβXY"
+    assert valid_translation(translated.from, translated.to)
 }
 
 test "queued append includes the newline and file names extend through semicolons" {

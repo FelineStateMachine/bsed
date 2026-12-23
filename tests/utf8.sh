@@ -30,12 +30,15 @@ check 'bb\naabaa\n' '[]\n[aa]\n' 's/^\(a*\)b*\1$/[\1]/'
 check 'éÉAa\n' '[é][A]\n' 's/\(.\)\1/[\1]/ig'
 check 'éÉAa\n' 'XÉXa\n' 's/./X/1;s/./X/3'
 check 'é😀a\n' '😀aé\n' 'y/é😀a/😀aé/'
+check 'a\n' 'b\n' 'y/aa/bc/'
+check 'é\n' 'a\n' 'y/éé/ab/'
 check 'é😀a\n' 'É😀a\n' 's🥚é🥚É🥚'
 check 'é😀a\n' '_é_😀_a_\n' 's/z*/_/g'
 check 'éa\n' 'éa$\n' -n l
 # GNU mode treats malformed input as raw bytes between valid characters.
 export BSED_MODE=gnu
 check 'a\0320b\n' 'X\0320X\n' 's/./X/g'
+check 'a\0320b\n' 'X\0320Y\n' 'y/ab/XY/'
 check 'a\0320b\n' '[a]\0320[b]\n' 's/.*/[&]/g'
 printf 's/\316/X/' >"$tmp/script"
 check 'a\0316b\n' 'aXb\n' -f "$tmp/script"

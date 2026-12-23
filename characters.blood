@@ -10,11 +10,11 @@ priv fn utf8_locale() -> bool needs { Characters } {
     Characters.mblen("é") == 2
 }
 
-priv fn translate_bytes(line: [u8], from: [u8], to: [u8], mut out: std.bytes.Bytes) {
+priv fn compile_byte_table(from: [u8], to: [u8]) -> [u8; 256] {
     let table: [u8; 256] = [0; 256]
     for i in 0..256 { table[i] = i.to_u8() }
     for i in 0..from.len() { table[from[i].to_u64()] = to[i] }
-    for b in line { out.push_byte(table[b.to_u64()]) }
+    table
 }
 
 // Malformed bytes are independent translation units, distinct from all
@@ -35,30 +35,90 @@ priv fn unit_count(bytes: [u8]) -> u64 {
     count
 }
 
-priv fn translate_utf8(line: [u8], from: [u8], to: [u8], overwrite: bool, mut out: std.bytes.Bytes) {
-    let table: Map<u32, u32> = Map.new()
+priv fn compile_units(from: [u8], to: [u8], overwrite: bool) -> Vec<UnitMap> {
+    let units: Vec<UnitMap> = []
+    let index: Map<u32, u64> = Map.new()
     let at: u64 = 0
     let dest: u64 = 0
     while at < from.len() {
         let key = next_unit(from, mut at)
         let value = next_unit(to, mut dest)
-        if overwrite || !table.contains(key) { table.insert(key, value) }
+        if index.lookup(key) is .Some(i) {
+            if overwrite { units[i].to = value }
+        } else {
+            index.insert(key, units.len())
+            units.push(UnitMap { from: key, to: value })
+        }
     }
-    at = 0
+    units.sort()
+    units
+}
+
+priv fn compile_translation(move parts: TranslationParts, utf8: bool, raw_script: bool, dialect: Dialect) -> Translation {
+    let TranslationParts { from, to } = move parts
+    let map: TranslationMap = if raw_script {
+        let source = decode_bytes(from)
+        let target = decode_bytes(to)
+        .Units(compile_units(source.view_of(), target.view_of(), false))
+    } else if utf8 {
+        .Units(compile_units(from, to, dialect is .Bsd))
+    } else {
+        let source = decode_bytes(from)
+        let target = decode_bytes(to)
+        .Bytes(compile_byte_table(source.view_of(), target.view_of()))
+    }
+    Translation { from, to, map }
+}
+
+priv fn lookup_unit(units: [UnitMap], key: u32) -> u32 {
+    if units.len() <= 8 {
+        for unit in units { if unit.from == key { return unit.to } }
+        return key
+    }
+    let lo: u64 = 0
+    let hi = units.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let unit = units[mid]
+        if unit.from == key { return unit.to }
+        if unit.from < key { lo = mid + 1 } else { hi = mid }
+    }
+    key
+}
+
+priv fn emit_unit(value: u32, mut out: std.bytes.Bytes) {
+    if value >= 1114112 { out.push_byte((value - 1114112).to_u8()) }
+    else if value < 128 { out.push_byte(value.to_u8()) }
+    else { let _ = out.push_scalar(value) }
+}
+
+priv fn translate_units(line: [u8], units: [UnitMap], mut out: std.bytes.Bytes) {
+    out.clear()
+    let at: u64 = 0
     while at < line.len() {
-        let cp = next_unit(line, mut at)
-        let value = table.get(cp) ?? cp
-        if value >= 1114112 { out.push_byte((value - 1114112).to_u8()) }
-        else { out.push_scalar(value) }
+        let b = line[at]
+        if b < 128 {
+            emit_unit(lookup_unit(units, b.to_u32()), mut out)
+            at += 1
+            continue
+        }
+        if (try std.bytes.decode_utf8_at(line, at)) is .Ok(d) {
+            emit_unit(lookup_unit(units, d.c), mut out)
+            at += d.len
+        } else {
+            emit_unit(lookup_unit(units, 1114112 + b.to_u32()), mut out)
+            at += 1
+        }
     }
 }
 
-priv fn translate(line: [u8], from: str, to: str, dialect: Dialect, mut out: std.bytes.Bytes) needs { Characters } {
-    out.clear()
-    if utf8_locale() {
-        translate_utf8(line, from, to, dialect is .Bsd, mut out)
-    } else {
-        translate_bytes(line, decode_bytes(from), decode_bytes(to), mut out)
+priv fn apply_translation(translation: Translation, line: [u8], mut out: std.bytes.Bytes) {
+    match translation.map {
+        .Bytes(table) => {
+            out.clear()
+            for b in line { out.push_byte(table[b.to_u64()]) }
+        },
+        .Units(units) => translate_units(line, units, mut out),
     }
 }
 
@@ -174,27 +234,50 @@ test "translation clears output and maps embedded newlines without cascading" {
     provide { Characters } {
         let out = std.bytes.Bytes.new()
         out.push_str("old")
-        translate("abc\nd", "ab\n", "b\na", .Posix, mut out)
+        let parts = TranslationParts { from: "ab\n", to: "b\na" }
+        apply_translation(compile_translation(move parts, true, false, .Posix), "abc\nd", mut out)
         assert std.bytes.eq(out, "b\ncad")
     }
 }
 
 test "translation uses bytes in C and scalars in UTF-8" {
     let out = std.bytes.Bytes.new()
-    translate_bytes("éê", "éê", "öō", mut out)
+    let source = encode_bytes([195, 169, 195, 170])
+    let target = encode_bytes([195, 182, 197, 141])
+    let parts = TranslationParts { from: source, to: target }
+    apply_translation(compile_translation(move parts, false, false, .Posix), "éê", mut out)
     assert std.bytes.eq(out, "Ŷō")
     out.clear()
-    translate_utf8("aé🙂x", "aé🙂", "語🙂a", false, mut out)
+    let parts = TranslationParts { from: "aé🙂", to: "語🙂a" }
+    apply_translation(compile_translation(move parts, true, false, .Posix), "aé🙂x", mut out)
     assert std.bytes.eq(out, "語🙂ax")
     out.clear()
     let line: [u8; 5] = [255, 'a', 0, 195, 195]
-    translate_utf8(line, "a", "z", false, mut out)
+    let parts = TranslationParts { from: "a", to: "z" }
+    apply_translation(compile_translation(move parts, true, false, .Posix), line, mut out)
     let expected: [u8; 5] = [255, 'z', 0, 195, 195]
     assert std.bytes.eq(out, expected)
     out.clear()
-    translate_utf8("a", "aa", "bc", false, mut out)
+    let parts = TranslationParts { from: "aa", to: "bc" }
+    let first = compile_translation(move parts, true, false, .Posix)
+    apply_translation(first, "a", mut out)
     assert std.bytes.eq(out, "b")
     out.clear()
-    translate_utf8("a", "aa", "bc", true, mut out)
+    let parts = TranslationParts { from: "aa", to: "bc" }
+    let last = compile_translation(move parts, true, false, .Bsd)
+    apply_translation(last, "a", mut out)
     assert std.bytes.eq(out, "c")
+    out.clear()
+    let parts = TranslationParts { from: "aa", to: "bc" }
+    apply_translation(compile_translation(move parts, false, false, .Posix), "a", mut out)
+    assert std.bytes.eq(out, "c")
+    out.clear()
+    let raw = encode_bytes([206, 195, 169])
+    let raw_to = encode_bytes([97, 166])
+    // malformed 206 -> a; é -> malformed byte 166
+    let parts = TranslationParts { from: raw, to: raw_to }
+    let line: [u8; 3] = [206, 195, 169]
+    apply_translation(compile_translation(move parts, false, true, .Gnu), line, mut out)
+    let expected2: [u8; 2] = [97, 166]
+    assert std.bytes.eq(out, expected2)
 }
