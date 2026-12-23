@@ -1,7 +1,7 @@
 # Performance
 
 These measurements come from source builds compiled with Blood 0.0.19, not the
-prebuilt `0.1.0` release downloads. Across 21 synthetic streaming workloads at
+prebuilt release downloads. Across 21 synthetic streaming workloads at
 200,000 rows, `bsed` finished ahead of GNU sed 4.10 on both Apple Silicon macOS
 and x86-64 Linux, and ahead of macOS `/usr/bin/sed` on all 17 shared workloads.
 `bsed` loses on most short-input launch benchmarks, produces much larger binaries,

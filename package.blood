@@ -1,6 +1,6 @@
 Package {
     name: "bsed"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bsed.main"
     src: "src"
     toolchain: "0.0.19"

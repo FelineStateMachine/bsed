@@ -4,7 +4,7 @@
 It executes scripts directly and never delegates to another `sed`. By default
 it targets POSIX.1-2024, with opt-in modes for GNU and macOS BSD scripts.
 
-You can [download bsed 0.1.0](https://src.rest/cat/bsed/releases/#v0.1.0) as
+You can [download bsed 0.1.1](https://src.rest/cat/bsed/releases/#v0.1.1) as
 prebuilt arm64 and x86_64 archives for macOS, Linux (glibc 2.29+), and
 experimental Windows.
 

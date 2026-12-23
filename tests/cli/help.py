@@ -9,9 +9,9 @@ sed = Path(sys.argv[1]).resolve()
 count = 0
 
 VERSIONS = {
-    'posix': b'bsed 0.1.0 (POSIX mode)\n',
-    'gnu': b'bsed 0.1.0 (GNU compatibility mode)\n',
-    'bsd': b'bsed 0.1.0 (BSD compatibility mode)\n',
+    'posix': b'bsed 0.1.1 (POSIX mode)\n',
+    'gnu': b'bsed 0.1.1 (GNU compatibility mode)\n',
+    'bsd': b'bsed 0.1.1 (BSD compatibility mode)\n',
 }
 HELP_MARKERS = {
     'posix': b'bsed POSIX mode',
