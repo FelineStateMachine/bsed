@@ -35,6 +35,7 @@ check 'é\n' 'a\n' 'y/éé/ab/'
 check 'é😀a\n' 'É😀a\n' 's🥚é🥚É🥚'
 check 'é😀a\n' '_é_😀_a_\n' 's/z*/_/g'
 check 'éa\n' 'éa$\n' -n l
+check 'x\302\255\342\200\213\342\200\256\357\273\277\n' 'x\\302\\255\\342\\200\\213\\342\\200\\256\\357\\273\\277$\n' -n l
 # GNU mode treats malformed input as raw bytes between valid characters.
 export BSED_MODE=gnu
 check 'a\0320b\n' 'X\0320X\n' 's/./X/g'

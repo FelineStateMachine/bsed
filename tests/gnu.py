@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix='bsed gnu ') as directory:
     check(['-E', 's/a{1}*/X/'], b'aaa', b'X')
     check([r'/l\{1,2}/p'], status=1, message=b'Unmatched \\{')
     # Larger than Darwin RE_DUP_MAX: native counted repetition and capture
-    # must preserve numbering for subsequent libc-backed expressions.
+    # must preserve numbering for subsequent expressions.
     check(['-E', r's/(a{1024})\W+/[\1]/;s/b/B/'], b'a' * 1024 + b'!!b', b'[' + b'a' * 1024 + b']B')
     check(['-E', 's/a{32768}/b/'], status=1, message=b'Regular expression too big')
     check(['--sandbox', '-e', 'w unwanted', '-e', 'e touch unwanted'], status=1,

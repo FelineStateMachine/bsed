@@ -1,8 +1,8 @@
 namespace bsed
 
-// Darwin TRE can lose matches involving an empty backreference. Compile
+// The byte VM retains leftmost-longest matches even for empty references. Compile
 // only the straight-line, byte-oriented subset. Also handle large GNU
-// bounds beyond Darwin RE_DUP_MAX when this parser accepts every atom.
+// bounds beyond the usual RE_DUP_MAX when this parser accepts every atom.
 priv struct Bre {
     code: Vec<BreOp>
     classes: Vec<[bool; 256]>
@@ -39,7 +39,7 @@ priv fn bre_class(src: [u8], mut at: u64, mut bre: Bre) -> Option<BreAtom> {
             bre.classes.push(table)
             return .Some(.Class(bre.classes.len() - 1))
         }
-        // Leave locale classes, collating elements and escapes to libc.
+        // Leave locale classes, collating elements and escapes to the general matcher.
         if c == '[' || c == '\\' { return .None }
         at += 1
         let last = c
@@ -64,15 +64,29 @@ priv fn bre_bound(src: [u8], mut at: u64) -> Option<u64> {
     if at == start { .None } else { .Some(n) }
 }
 
-priv fn compile_bre(src: [u8], extended: bool = false, large_bounds: bool = false) -> Option<Bre> {
-    let candidate = large_bounds && !src.is_empty()
+priv fn compile_bre(src: [u8], extended: bool = false, large_bounds: bool = false,
+    allow_plain: bool = false) -> Option<Bre> {
+    if src.len() > 4096 { return .None }
+    let candidate = (large_bounds || allow_plain) && !src.is_empty()
     for i in 0..src.len() {
         if src[i] >= 128 { return .None }
         if i > 0 && src[i - 1] == '\\' && src[i] >= '1' && src[i] <= '9' { candidate = true }
     }
     if !candidate { return .None }
-    let bre = Bre { code: [], classes: [], anchored: src[0] == '^', end: false }
-    let groups: Vec<u64> = []
+    let class_count: u64 = 0
+    for b in src {
+        if b == '[' { class_count += 1 }
+    }
+    if class_count > 256 { return .None }
+    let classes = if class_count == 0 { [] } else { Vec.with_capacity<[bool; 256]>(class_count) }
+    let bre = Bre {
+        code: Vec.with_capacity<BreOp>(src.len() + 4),
+        classes: move classes,
+        anchored: src[0] == '^',
+        end: false,
+    }
+    let groups: [u64; 10] = [0; 10]
+    let depth: u64 = 0
     let closed: [bool; 10] = [false; 10]
     let count: u64 = 0
     let referenced = false
@@ -97,12 +111,14 @@ priv fn compile_bre(src: [u8], extended: bool = false, large_bounds: bool = fals
         } else if extended && c == '(' {
             count += 1
             if count > 9 { return .None }
-            groups.push(count)
+            groups[depth] = count
+            depth += 1
             bre.code.push(BreOp { atom: .Save(2 * count) })
             continue
         } else if extended && c == ')' {
-            let group = groups.pop() ?? 0
-            if group == 0 { return .None }
+            if depth == 0 { return .None }
+            depth -= 1
+            let group = groups[depth]
             closed[group] = true
             bre.code.push(BreOp { atom: .Save(2 * group + 1) })
             if at < src.len() && (src[at] == '*' || src[at] == '+' || src[at] == '?' || src[at] == '{') {
@@ -116,12 +132,14 @@ priv fn compile_bre(src: [u8], extended: bool = false, large_bounds: bool = fals
             if e == '(' && !extended {
                 count += 1
                 if count > 9 { return .None }
-                groups.push(count)
+                groups[depth] = count
+                depth += 1
                 bre.code.push(BreOp { atom: .Save(2 * count) })
                 continue
             } else if e == ')' && !extended {
-                let group = groups.pop() ?? 0
-                if group == 0 { return .None }
+                if depth == 0 { return .None }
+                depth -= 1
+                let group = groups[depth]
                 closed[group] = true
                 bre.code.push(BreOp { atom: .Save(2 * group + 1) })
                 continue
@@ -186,13 +204,80 @@ priv fn compile_bre(src: [u8], extended: bool = false, large_bounds: bool = fals
         }
         bre.code.push(op)
     }
-    if !groups.is_empty() || (if large_bounds { !large } else { !referenced }) { return .None }
+    let invalid = if large_bounds { !large } else if allow_plain { false } else { !referenced }
+    if depth != 0 || invalid { return .None }
     bre.captures = count
     .Some(move bre)
 }
 
 priv fn compile_ere_bre(src: [u8]) -> Option<Bre> {
     compile_bre(src, true)
+}
+
+priv fn simple_overlap(a: BreAtom, b: BreAtom, classes: Vec<[bool; 256]>) -> bool {
+    if a is .Save(_) || a is .Ref(_) || b is .Save(_) || b is .Ref(_) { return false }
+    if a is .Any || b is .Any { return true }
+    match a {
+        .Byte(x) => match b {
+            .Byte(y) => x == y,
+            .Class(k) => classes[k][x.to_u64()],
+            _ => false,
+        },
+        .Class(k) => match b {
+            .Byte(y) => classes[k][y.to_u64()],
+            .Class(j) => {
+                let hit = false
+                for i in 0..256 {
+                    if classes[k][i] && classes[j][i] { hit = true }
+                }
+                hit
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Ordinary straight-line byte regexes: no captures beyond POSIX's nine,
+// no references, GNU extensions, locale classes or huge bounds. Adjacent
+// variable-length terms are ambiguous (and backtrack quadratically); keep
+// a fixed separator between them only when it is disjoint from both.
+priv fn compile_simple(src: [u8], extended: bool) -> Option<Bre> {
+    if src.is_empty() || src.len() > 512 { return .None }
+    for b in src {
+        if b == 0 || b >= 128 { return .None }
+    }
+    let .Some(bre) = compile_bre(src, extended, false, true) else { return .None }
+    let last_var = std.u64.MAX
+    let i: u64 = 0
+    while i < bre.code.len() {
+        let op = bre.code[i]
+        if op.atom is .Ref(_) { return .None }
+        if op.low > 255 || (op.high != std.u64.MAX && op.high > 255) { return .None }
+        let zero = op.low == 0 && op.high == 0
+        if !(op.atom is .Save(_)) && !zero && op.low != op.high {
+            if last_var != std.u64.MAX {
+                let prev = bre.code[last_var].atom
+                let separated = false
+                let k = last_var + 1
+                while k < i {
+                    let mid = bre.code[k]
+                    if !(mid.atom is .Save(_)) && !(mid.low == 0 && mid.high == 0) {
+                        separated = true
+                        if simple_overlap(prev, mid.atom, bre.classes) ||
+                            simple_overlap(op.atom, mid.atom, bre.classes) {
+                            return .None
+                        }
+                    }
+                    k += 1
+                }
+                if !separated { return .None }
+            }
+            last_var = i
+        }
+        i += 1
+    }
+    .Some(move bre)
 }
 
 // Each repetition has a fixed stride on this path, even a backreference.
@@ -206,7 +291,7 @@ priv struct BreRetry {
     stride: u64
 }
 
-priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries: Vec<BreRetry>) -> i32 {
+priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries: Vec<BreRetry>, simple: bool = false) -> i32 {
     if start > line.len() || (bre.anchored && start != 0) { return 0 }
     // No branches: mandatory literals must occur in order. Scan disjoint
     // spans, stopping at the last required byte (important for global s).
@@ -223,7 +308,7 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries
     let caps: [u64; 20] = [0; 20]
     retries.clear()
     // Limit exponential searches, counting both instructions and bytes.
-    let budget = 10000000 + 16 * line.len()
+    let budget = if simple { 65536 + 16 * (line.len() - start) } else { 10000000 + 16 * line.len() }
     let begin = start
     while begin <= line.len() {
         let found = false
@@ -340,7 +425,7 @@ test "BRE retries use whole reference strides including zero" {
     assert pairs[0] == 1 && pairs[1] == 2
 }
 
-test "BRE leave other patterns to libc" {
+test "BRE leave other patterns to the general matcher" {
     for src in [r#"\(abc\)"#, r#"\\1"#, r#"\(a\)*\1"#, r#"\(a\|b\)\1"#, r#"\([[:alpha:]]\)\1"#] {
         assert compile_bre(src) is .None
     }
@@ -447,4 +532,51 @@ test "byte dot spans NUL, respects bounds and retries a shorter capture" {
     assert pairs[1] == 6 && pairs[2] == 0 && pairs[3] == 3
     assert exec_bre(bre, "aa", 0, mut pairs, mut retries) == 0
     assert exec_bre(bre, "abcdeabcde", 0, mut pairs, mut retries) == 0
+}
+
+test "simple patterns cover anchors, classes and captures" {
+    let .Some(start) = compile_simple(r#"^start"#, false) else { assert false; return }
+    let pairs: [u64; 2] = [0; 2]
+    let retries: Vec<BreRetry> = []
+    assert exec_bre(start, "start", 0, mut pairs, mut retries) == 1
+    assert pairs[0] == 0 && pairs[1] == 5
+    assert exec_bre(start, "xstart", 0, mut pairs, mut retries) == 0
+    assert exec_bre(start, "xstart", 1, mut pairs, mut retries) == 0
+    let .Some(field) = compile_simple(r#"([a-z]+):([0-9]+)"#, true) else { assert false; return }
+    let six: [u64; 6] = [0; 6]
+    assert exec_bre(field, "xx tag:42 yy", 0, mut six, mut retries) == 1
+    assert six[0] == 3 && six[1] == 9
+    assert six[2] == 3 && six[3] == 6 && six[4] == 7 && six[5] == 9
+    assert exec_bre(field, "tag:xx", 0, mut six, mut retries) == 0
+    let .Some(end) = compile_simple(r#"end$"#, false) else { assert false; return }
+    assert exec_bre(end, "the end", 0, mut pairs, mut retries) == 1
+    assert pairs[0] == 4 && pairs[1] == 7
+    assert exec_bre(end, "the end!", 0, mut pairs, mut retries) == 0
+}
+
+test "simple patterns reject unsafe or unsupported forms" {
+    assert compile_simple("", false) is .None
+    let nul: [u8; 3] = ['a', 0, 'b']
+    assert compile_simple(nul, false) is .None
+    let utf8: [u8; 5] = ['c', 'a', 'f', 195, 169]
+    assert compile_simple(utf8, false) is .None
+    assert compile_simple(r#"\(a\)\1"#, false) is .None
+    assert compile_simple(r#"(a)\1"#, true) is .None
+    assert compile_simple(r#"a\|b"#, false) is .None
+    assert compile_simple(r#"(a|b)"#, true) is .None
+    assert compile_simple(r#"\w\+"#, false) is .None
+    assert compile_simple(r#"\w+"#, true) is .None
+    assert compile_simple(r#"\<start"#, false) is .None
+    assert compile_simple(r#"a\bb"#, false) is .None
+    assert compile_simple(r#"a^b"#, false) is .None
+    assert compile_simple(r#"a$b"#, false) is .None
+    assert compile_simple(r#"[[:alpha:]]"#, false) is .None
+    assert compile_simple(r#"[z-a]"#, false) is .None
+    assert compile_simple(r#"a{2,1}"#, true) is .None
+    assert compile_simple(r#"a{256}"#, true) is .None
+    assert compile_simple(r#"^\(a*\)\(a*\)$"#, false) is .None
+    assert compile_simple(r#"^a*(a*)$"#, true) is .None
+    assert compile_simple(r#".*a.*"#, true) is .None
+    assert compile_simple(r#"^\(a\)*$"#, false) is .None
+    assert compile_simple(r#"^(a)+$"#, true) is .None
 }

@@ -67,9 +67,41 @@ priv fn add_script_file(value: str, utf8: bool, mut script: std.bytes.Bytes) -> 
 
 priv fn cli_options(utf8: bool) -> Option<Options> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let mode = std.sys.Env.var("BSED_MODE")
-    let args = if utf8 { std.os.args() } else { encoded_args(std.os.args_bytes()) }
+    let raw = std.os.args_bytes()
+    let malformed = utf8 && (for arg in raw {
+        if !std.bytes.is_valid_utf8(arg) { break true }
+    } else { false })
+    let args = if utf8 && !malformed {
+        let text: Vec<str> = []
+        for arg in raw { text.push(arg.to_str() ?? return .None) }
+        text
+    } else { encoded_args(raw) }
     let posix_env = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
-    let .Some(opts) = parse_options_env(args, utf8, mode, posix_env) else { return .None }
+    let .Some(opts) = parse_options_env(args, utf8 && !malformed, mode, posix_env) else { return .None }
+    if malformed {
+        // Keep malformed GNU -e and positional scripts lossless, just like
+        // -f. Never open a lossy replacement for an invalid operand name.
+        if !(opts.dialect is .Gnu) {
+            std.sys.Stdio.eprintln("bsed: invalid UTF-8 in arguments")
+            return .None
+        }
+        opts.raw_script = true
+        for path in mut opts.files {
+            let bytes = decode_bytes(path)
+            path = try { bytes.to_str()? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("bsed: invalid UTF-8 in file name: ${terminal_text(bytes)}")
+                    return .None
+                },
+            }
+        }
+        opts.suffix = try { decode_bytes(opts.suffix).to_str()? } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bsed: invalid UTF-8 in backup suffix")
+                return .None
+            },
+        }
+    }
     if opts.dialect is .Gnu {
         opts.posix_env = posix_env
         if opts.width == std.u64.MAX {

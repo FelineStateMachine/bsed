@@ -17,7 +17,6 @@ priv fn seeded_bytes(mut rng: std.rand.Rng, limit: u64) -> Vec<u8>
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn steady_substitute(mut matcher: Matcher, sub: Sub, line: [u8], mut out: std.bytes.Bytes) -> i32
-    needs { Rx }
     requires out.cap() >= 4096 && line.len() <= 128
     ensures { status => status == 0 || status == 1 } {
     substitute(mut matcher, sub, line, mut out)
@@ -33,7 +32,7 @@ priv fn steady_transfer(mut dst: Space, src: Space, append: bool, delimiter: u8)
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn steady_select_regex(pattern: Space, mut matcher: Matcher, mut input: Input) -> bool
-    needs { Rx, std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace }
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, InPlace }
     requires !pattern.data.is_empty() {
     accepts(.Regex(1), pattern, mut matcher, mut input, []) ?? false
 }
@@ -124,32 +123,29 @@ pub fn bench_scan_line(mut b: std.perf.Bencher) -> u64 {
 }
 
 test "seeded substitution replaces every digit byte" (seed: u64) {
-    provide { Rx } {
-        let script = Script { steps: [], expressions: [Expression { source: "[0-9]" }] }
-        let .Some(matcher) = compile_regex(script, false, false) else { assert false; return }
-        defer free_regex()
-        let rng = std.rand.seeded(seed)
-        let sub = Sub { regex: 1, replacement: std.bytes.of_str("#"), global: true }
-        let out = std.bytes.Bytes.with_capacity(256)
-        let trial: u64 = 0
-        while trial < 32 {
-            let line = seeded_bytes(mut rng, 96)
-            let digits: u64 = 0
-            for byte in line { if byte >= '0' && byte <= '9' { digits += 1 } }
-            let status = substitute(mut matcher, sub, line, mut out)
-            if digits == 0 {
-                assert status == 0
-            } else {
-                assert status == 1
-                assert out.len() == line.len()
-                for i in 0..line.len() {
-                    let old = line[i]
-                    let got = out.byte(i)
-                    if old >= '0' && old <= '9' { assert got == '#' } else { assert got == old }
-                }
+    let script = Script { steps: [], expressions: [Expression { source: "[0-9]" }] }
+    let .Some(matcher) = compile_regex(script, false, false) else { assert false; return }
+    let rng = std.rand.seeded(seed)
+    let sub = Sub { regex: 1, replacement: std.bytes.of_str("#"), global: true }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let trial: u64 = 0
+    while trial < 32 {
+        let line = seeded_bytes(mut rng, 96)
+        let digits: u64 = 0
+        for byte in line { if byte >= '0' && byte <= '9' { digits += 1 } }
+        let status = substitute(mut matcher, sub, line, mut out)
+        if digits == 0 {
+            assert status == 0
+        } else {
+            assert status == 1
+            assert out.len() == line.len()
+            for i in 0..line.len() {
+                let old = line[i]
+                let got = out.byte(i)
+                if old >= '0' && old <= '9' { assert got == '#' } else { assert got == old }
             }
-            trial += 1
         }
+        trial += 1
     }
 }
 
@@ -177,7 +173,7 @@ test "seeded hold transfer preserves bytes and terminator" (seed: u64) {
 }
 
 test "seeded range and stepped selection agrees with arithmetic" (seed: u64) {
-    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         let rng = std.rand.seeded(seed)
         let input = new_input()
         let pattern = Space { data: std.bytes.Bytes.new() }
@@ -242,10 +238,9 @@ test "seeded field and byte scanning report first delimiters" (seed: u64) {
 }
 
 test "steady-state kernel wrappers stay within zero budgets" {
-    provide { Rx, std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.os.Libc, InPlace } {
         let script = Script { steps: [], expressions: [Expression { source: "[a-z]+" }] }
         let .Some(matcher) = compile_regex(script, true, true) else { assert false; return }
-        defer free_regex()
         let line = b"The quick brown fox jumps over the lazy dog 0123456789. The quick brown fox jumps over the lazy dog 0123456789."
         let sub = Sub { regex: 1, replacement: std.bytes.of_str("<&>"), global: true }
         let out = std.bytes.Bytes.with_capacity(4096)

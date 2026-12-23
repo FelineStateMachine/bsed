@@ -1,13 +1,41 @@
 namespace bsed
 
-extern service Characters {
-    fn mblen(bytes: [u8]) -> i32 = "mblen"
-    fn printable(cp: u32) -> i32 = "iswprint"
+// Resolve the character mode once, before parsing arguments. Do not mutate
+// the process locale or consult the environment in an editing cycle.
+priv fn utf8_locale() -> bool needs { std.sys.Env } {
+    let locale = std.sys.Env.var_non_empty("LC_ALL") ?? std.sys.Env.var_non_empty("LC_CTYPE") ?? std.sys.Env.var("LANG") ?? ""
+    let end = std.bytes.find_byte(locale, 0, locale.len(), '@')
+    let lower = std.text.ascii_lower_str(locale[..end].clone())
+    lower.ends_with(".utf-8") || lower.ends_with(".utf8") || lower == "utf-8" || lower == "utf8"
 }
 
-// Probe LC_CTYPE after setlocale: C rejects this sequence, UTF-8 consumes both bytes.
-priv fn utf8_locale() -> bool needs { Characters } {
-    Characters.mblen("é") == 2
+// Use the same pinned Unicode data as the regex engine. Display width is
+// not a printability test: combining marks can be printable but zero-width.
+priv const PRINTABLE: buf<regex.Chars> = regex.ucd.pcre_print_ranges()
+
+priv const FORMAT_CONTROLS: buf<regex.Chars> = regex.ucd.general_ranges("Cf")
+
+priv fn in_ranges(ranges: buf<regex.Chars>, cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi = ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let range = ranges[mid]
+        if cp.to_u64() < range.lo { hi = mid }
+        else if cp.to_u64() >= range.hi { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+priv fn printable(cp: u32) -> bool {
+    in_ranges(PRINTABLE, cp) && !in_ranges(FORMAT_CONTROLS, cp)
+}
+
+test "Unicode listing includes combining marks but not control scalars" {
+    assert printable(0x301) && printable(0xe9) && printable(0x1f600)
+    assert !printable(0xad) && !printable(0x200b) && !printable(0x202e) && !printable(0xfeff)
+    assert !printable(0x1b) && !printable(0x85) && !printable(0x2028)
 }
 
 priv fn compile_byte_table(from: [u8], to: [u8], overwrite: bool) -> [u8; 256] {
@@ -157,12 +185,12 @@ priv fn list_fold(mut column: u64, width: u64, limit: u64, zero_folds: bool, mut
     column += width
 }
 
-priv fn list_line(line: [u8], mut out: std.bytes.Bytes) needs { Characters } {
+priv fn list_line(line: [u8], mut out: std.bytes.Bytes) {
     list_records(line, mut out, .Posix, 70, '\n')
 }
 
-priv fn list_records(line: [u8], mut out: std.bytes.Bytes, dialect: Dialect, limit: u64, delimiter: u8) needs { Characters } {
-    let utf8 = utf8_locale() && !(dialect is .Gnu)
+priv fn list_records(line: [u8], mut out: std.bytes.Bytes, dialect: Dialect, limit: u64, delimiter: u8, unicode: bool = false) {
+    let utf8 = unicode && !(dialect is .Gnu)
     let zero_folds = dialect is .Bsd
     let column: u64 = 0
     let at: u64 = 0
@@ -172,7 +200,7 @@ priv fn list_records(line: [u8], mut out: std.bytes.Bytes, dialect: Dialect, lim
         // and malformed input fall through to one octal escape per byte.
         if b >= 194 && utf8 {
             if (try std.bytes.decode_utf8_at(line, at)) is .Ok(d) {
-                if Characters.printable(d.c) != 0 {
+                if printable(d.c) {
                     list_fold(mut column, 1, limit, zero_folds, mut out)
                     out.push_bytes(line[at..at + d.len])
                     at += d.len
@@ -223,24 +251,20 @@ priv fn list_records(line: [u8], mut out: std.bytes.Bytes, dialect: Dialect, lim
 }
 
 test "list appends, names controls, and escapes binary data in octal" {
-    provide { Characters } {
-        let out = std.bytes.Bytes.new()
-        list_line("", mut out)
-        let bytes: [u8; 15] = [7, 8, 9, 10, 11, 12, 13, '\\', '$', ' ', 0, 31, 127, 128, 255]
-        list_line(bytes, mut out)
-        assert std.bytes.eq(out, "$$\n\\a\\b\\t$$\n\\v\\f\\r\\\\$$ \\000\\037\\177\\200\\377$$\n")
-    }
+    let out = std.bytes.Bytes.new()
+    list_line("", mut out)
+    let bytes: [u8; 15] = [7, 8, 9, 10, 11, 12, 13, '\\', '$', ' ', 0, 31, 127, 128, 255]
+    list_line(bytes, mut out)
+    assert std.bytes.eq(out, "$$\n\\a\\b\\t$$\n\\v\\f\\r\\\\$$ \\000\\037\\177\\200\\377$$\n")
 }
 
 test "list folds before a whole escape and reserves a column for the marker" {
-    provide { Characters } {
-        let out = std.bytes.Bytes.new()
-        let prefix = "012345678901234567890123456789012345678901234567890123456789012345"
-        list_line("${prefix}x\t", mut out)
-        list_line("${prefix}xx\t", mut out)
-        list_line("${prefix}\x01", mut out)
-        assert std.bytes.eq(out, "${prefix}x\\t$$\n${prefix}xx\\\n\\t$$\n${prefix}\\\n\\001$$\n")
-    }
+    let out = std.bytes.Bytes.new()
+    let prefix = "012345678901234567890123456789012345678901234567890123456789012345"
+    list_line("${prefix}x\t", mut out)
+    list_line("${prefix}xx\t", mut out)
+    list_line("${prefix}\x01", mut out)
+    assert std.bytes.eq(out, "${prefix}x\\t$$\n${prefix}xx\\\n\\t$$\n${prefix}\\\n\\001$$\n")
 }
 
 priv fn translated(translation: Translation, line: [u8], mut out: std.bytes.Bytes) {
@@ -251,13 +275,11 @@ priv fn translated(translation: Translation, line: [u8], mut out: std.bytes.Byte
 }
 
 test "translation clears output and maps embedded newlines without cascading" {
-    provide { Characters } {
-        let out = std.bytes.Bytes.new()
-        out.push_str("old")
-        let parts = TranslationParts { from: "ab\n", to: "b\na" }
-        translated(compile_translation(move parts, true, false, .Posix), "abc\nd", mut out)
-        assert std.bytes.eq(out, "b\ncad")
-    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("old")
+    let parts = TranslationParts { from: "ab\n", to: "b\na" }
+    translated(compile_translation(move parts, true, false, .Posix), "abc\nd", mut out)
+    assert std.bytes.eq(out, "b\ncad")
 }
 
 test "translation uses bytes in C and scalars in UTF-8" {

@@ -18,7 +18,7 @@ priv fn before_read(script: Script, mut input: Input, mut out: Output)
 }
 
 priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: Matcher, mut input: Input, mut files: Vec<Destination>, mut out: Output)
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, std.sys.Process, InPlace } fails { std.sys.IoError, RegexError, DestinationError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Process, InPlace } fails { std.sys.IoError, RegexError, DestinationError } {
     let pattern = Space { data: std.bytes.Bytes.new() }
     let hold = Space { data: std.bytes.Bytes.new() }
     let scratch = std.bytes.Bytes.new()
@@ -164,7 +164,7 @@ priv fn execute(script: Script, opts: Options, operands: Vec<str>, mut matcher: 
                 },
                 .List(width) => {
                     separate(mut out)
-                    list_records(pattern.data, mut out.data, opts.dialect, width ?? opts.width, input.delimiter)
+                    list_records(pattern.data, mut out.data, opts.dialect, width ?? opts.width, input.delimiter, input.utf8)
                 },
                 .ReadFirst(path) => copy_file(path, mut out)?,
                 .Append(_) | .Read(_) | .ReadLine(_) => out.queued.push(pc - 1),

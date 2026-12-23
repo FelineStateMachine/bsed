@@ -5,7 +5,7 @@ build:
 # Run compiler checks, unit tests and black-box CLI tests.
 test: build
     blood check
-    blood lint
+    blood lint bsed
     blood test
     sh tests/smoke.sh ./bsed
     sh tests/posix.sh ./bsed
@@ -18,6 +18,7 @@ test: build
     python3 tests/inspection.py ./bsed
     python3 tests/follow.py ./bsed
     python3 tests/gnu.py ./bsed
+    python3 tests/regex_cases.py ./bsed
     python3 tests/writebuf.py ./bsed
     python3 tests/bsd.py ./bsed
     sh tests/completions.sh

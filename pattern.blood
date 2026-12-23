@@ -1,0 +1,222 @@
+namespace bsed
+
+// Only operators recognized by sed may reach the package parser as syntax.
+// In particular script bytes cannot introduce inline options or lookarounds.
+priv struct Lowered {
+    text: str
+    groups: u64
+    backrefs: bool
+    lazy: bool
+    right_context: bool
+    reference_bound: u64
+}
+
+priv fn reject_pattern(mut error: CompileProblem, code: u8) -> Option<Lowered> {
+    error.message = regex_error_message(code)
+    .None
+}
+
+priv fn pattern_literal(mut out: std.bytes.Bytes, c: u8, utf8: bool) {
+    if c >= 128 && !utf8 {
+        out.push_str("\\x")
+        out.push_hex(c.to_u64(), 2, .Lower)
+    } else {
+        match c {
+            '(' | ')' | '{' | '}' | '[' | ']' | '+' | '*' | '?' | '.' | '^' | '$' | '|' | '\\' | '-' | '&' | '~' => out.push_byte('\\'),
+            _ => {},
+        }
+        out.push_byte(c)
+    }
+}
+
+priv fn class_name(name: [u8], utf8: bool, mut out: std.bytes.Bytes) -> bool {
+    // parse_runtime's POSIX classes are ASCII-only. Request Unicode
+    // properties explicitly without changing the byte-mode definitions.
+    let kind = std.bytes.to_str(name) ?? return false
+    let property = match kind {
+        "alpha" => "\\p{Alphabetic}", "alnum" => "\\p{Alphabetic}\\p{Nd}",
+        "digit" => "\\p{Nd}", "lower" => "\\p{Lowercase}", "upper" => "\\p{Uppercase}",
+        "space" => "\\s", "blank" => "\\p{Zs}\\t", "cntrl" => "\\p{Cc}",
+        "punct" => "\\p{P}\\p{S}", "graph" => "\\p{L}\\p{M}\\p{N}\\p{P}\\p{S}",
+        "print" => "\\p{L}\\p{M}\\p{N}\\p{P}\\p{S}\\p{Zs}",
+        "xdigit" => "", _ => return false,
+    }
+    if utf8 && !property.is_empty() { out.push_str(property) }
+    else { out.push_str("[:$kind:]") }
+    true
+}
+
+priv fn pattern_class(src: [u8], mut at: u64, utf8: bool, lines: bool, mut out: std.bytes.Bytes) -> u8 {
+    out.push_byte('[')
+    if at < src.len() && src[at] == '^' {
+        at += 1
+        out.push_byte('^')
+        if lines { out.push_str("\\n") }
+    }
+    let first = at
+    while at < src.len() {
+        let c = src[at]
+        if c == ']' && at != first { at += 1; out.push_byte(']'); return 0 }
+        if c == '[' && at + 1 < src.len() {
+            let mark = src[at + 1]
+            if mark == ':' || mark == '.' || mark == '=' {
+                at += 2
+                let begin = at
+                while at + 1 < src.len() && !(src[at] == mark && src[at + 1] == ']') { at += 1 }
+                if at + 1 >= src.len() { return 3 }
+                let element = src[begin..at]
+                if mark == ':' {
+                    if !class_name(element, utf8, mut out) { return 14 }
+                } else {
+                    if element.len() != 1 && !(utf8 && (try std.bytes.decode_utf8_at(element, 0)) is .Ok(d) && d.len == element.len()) { return 1 }
+                    for b in element { pattern_literal(mut out, b, utf8) }
+                }
+                at += 2
+                continue
+            }
+        }
+        if c == '-' && at > first && at + 1 < src.len() && src[at + 1] != ']' { out.push_byte(c) }
+        else { pattern_literal(mut out, c, utf8) }
+        at += 1
+    }
+    3
+}
+
+priv fn repeat_interval(src: [u8], mut at: u64, extended: bool, gnu: bool, mut out: std.bytes.Bytes) -> u8 {
+    let begin = at
+    let .Some(low) = bre_bound(src, mut at) else { return if at > begin { 10 } else { 6 } }
+    let max: u64 = if gnu { 32767 } else { 255 }
+    if low > max { return 10 }
+    if at < src.len() && src[at] == ',' {
+        at += 1
+        if at < src.len() && digit(src[at]) {
+            let .Some(high) = bre_bound(src, mut at) else { return 10 }
+            if high > max { return 10 }
+            if high < low { return 6 }
+        }
+    }
+    let end = at
+    if !extended {
+        if at == src.len() || src[at] != '\\' { return 5 }
+        at += 1
+    }
+    if at == src.len() { return 5 }
+    if src[at] != '}' { return 6 }
+    at += 1
+    out.push_byte('{')
+    out.push_bytes(src[begin..end])
+    out.push_byte('}')
+    0
+}
+
+priv fn lower_pattern(src: [u8], extended: bool, utf8: bool, bsd: bool, gnu: bool,
+    multiline: bool, mut error: CompileProblem) -> Option<Lowered> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let groups: u64 = 0
+    let parents: Vec<u64> = []
+    let anchors: Vec<u8> = [0]
+    let closed: [bool; 10] = [false; 10]
+    let backrefs = false
+    let lazy = false
+    let right_context = false
+    let alternatives = false
+    // Conservative upper bound for finite alternative/backreference search.
+    // One scalar per token and at most the entire prefix per reference.
+    let bound: u64 = 0
+    let unit: u64 = if utf8 { 4 } else { 1 }
+    let at: u64 = 0
+    let repeatable = false
+    let branch = true
+    while at < src.len() {
+        let escaped = src[at] == '\\'
+        if escaped { at += 1 }
+        if at == src.len() { return reject_pattern(mut error, 12) }
+        let c = src[at]
+        at += 1
+        bound = std.num.min(bound + unit, 4097)
+        let op = escaped != extended
+        let ext = op && (extended || !bsd)
+        if op && c == '(' {
+            groups += 1
+            parents.push(groups)
+            anchors.push(0)
+            out.push_byte(c)
+            repeatable = false
+            branch = true
+            continue
+        }
+        if op && c == ')' && !(extended && parents.is_empty()) {
+            let n = parents.pop() ?? return reject_pattern(mut error, 11)
+            let _ = anchors.pop() ?? 0
+            if n < 10 { closed[n] = true }
+            out.push_byte(c)
+        } else if ext && c == '|' {
+            alternatives = true
+            out.push_byte(c)
+            repeatable = false
+            branch = true
+            continue
+        } else if !escaped && c == '[' {
+            let code = pattern_class(src, mut at, utf8, multiline, mut out)
+            if code != 0 { return reject_pattern(mut error, code) }
+        } else if escaped && c >= '1' && c <= '9' && !(extended && bsd) {
+            if !closed[(c - '0').to_u64()] { return reject_pattern(mut error, 2) }
+            backrefs = true
+            bound *= 2
+            // Sed consumes just one digit. Do not let the fallback engine
+            // reinterpret a following literal digit as octal or group 10.
+            let followed = at < src.len() && digit(src[at])
+            if followed { out.push_str("(?:") }
+            out.push_byte('\\')
+            out.push_byte(c)
+            if followed { out.push_byte(')') }
+        } else if extended && !gnu && !escaped && c == '{' && (at == src.len() || !digit(src[at])) {
+            pattern_literal(mut out, c, utf8)
+        } else if (ext && (c == '+' || c == '?')) || (!escaped && c == '*') || (op && c == '{') {
+            if !repeatable {
+                if !extended && branch && c == '*' { pattern_literal(mut out, c, utf8) }
+                else { return reject_pattern(mut error, 9) }
+            } else {
+                if c != '?' { bound = 4097 }
+                if c == '{' {
+                    let code = repeat_interval(src, mut at, extended, gnu, mut out)
+                    if code != 0 { return reject_pattern(mut error, code) }
+                } else { out.push_byte(c) }
+                if extended && !gnu && !bsd && at < src.len() && src[at] == '?' {
+                    // The default dialect also accepts reluctant ERE repeats.
+                    lazy = true
+                    out.push_byte('?')
+                    at += 1
+                }
+                repeatable = false
+                continue
+            }
+        } else if !escaped && (c == '^' || c == '$') && (extended ||
+            (c == '^' && branch) || (c == '$' && (at == src.len() ||
+            (at + 1 < src.len() && src[at] == '\\' && (src[at + 1] == ')' || src[at + 1] == '|'))))) {
+            if c == '$' { right_context = true }
+            // Darwin keeps the first bare anchor among competing empty
+            // branches in the same ERE. Leave the other branches intact.
+            if bsd && extended && branch && (at == src.len() || src[at] == '|' || src[at] == ')') {
+                let depth = parents.len()
+                if anchors[depth] == 0 { anchors[depth] = c }
+                if anchors[depth] != c { out.push_str("\\b\\B") }
+                else { out.push_byte(c) }
+            } else { out.push_byte(c) }
+            repeatable = false
+            branch = false
+            continue
+        } else if !escaped && c == '.' { out.push_byte(c) }
+        else if escaped && !bsd && (c == 'w' || c == 'W' || c == 's' || c == 'S' || c == 'b' || c == 'B' || c == '<' || c == '>' || c == '`' || c == '\'') {
+            out.push_byte('\\')
+            if c != 'w' && c != 'W' && c != 's' && c != 'S' && c != '`' { right_context = true }
+            out.push_byte(if c == '`' { 'A' } else if c == '\'' { 'z' } else { c })
+        } else { pattern_literal(mut out, c, utf8) }
+        repeatable = true
+        branch = false
+    }
+    if !parents.is_empty() { return reject_pattern(mut error, 4) }
+    let text = out.into_str() ?? return .None
+    let reference_bound = if alternatives && !right_context && bound <= 4096 { bound } else { 0 }
+    .Some(Lowered { text, groups, backrefs, lazy, right_context, reference_bound })
+}

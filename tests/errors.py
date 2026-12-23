@@ -156,7 +156,7 @@ if locale:
     assert lines[1].endswith(' | s/é/a/;1}'), lines[1]
     assert lines[2].endswith(' | ' + ' ' * 8 + '^'), lines[2]
 
-# Regex compile diagnostics use the typed libc reason and point into the RE.
+# Regex compile diagnostics use the dialect-specific reason and point into the RE.
 for mode in ('posix', 'bsd'):
     p = run(['-E', '-e', 's/(a/x/'], mode)
     assert p.returncode == 1 and p.stdout == b'', (mode, p.returncode, p.stderr)

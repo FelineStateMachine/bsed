@@ -8,7 +8,7 @@ priv fn flush_prior(mut out: Output) needs { std.sys.Stdio, std.sys.Fs } {
 
 priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matcher: Matcher,
     mut files: Vec<Destination>, mut out: Output, mut quit: bool) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process, std.sys.Random } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace, std.sys.Process, std.sys.Random } {
     let input = new_input()
     input.utf8 = out.utf8
     input.delimiter = out.delimiter
@@ -71,9 +71,9 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
 }
 
 priv fn run(script: Script, opts: Options, mut matcher: Matcher, mut files: Vec<Destination>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process, std.sys.Random } {
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace, std.sys.Process, std.sys.Random } {
     let out = Output { readers: [], data: std.bytes.Bytes.new(),
-        dest_buf: std.bytes.Bytes.new(), direct: opts.lazy || opts.unbuffered, queued: [], utf8: utf8_locale(),
+        dest_buf: std.bytes.Bytes.new(), direct: opts.lazy || opts.unbuffered, queued: [], utf8: matcher.utf8,
         dialect: opts.dialect, delimiter: if opts.zero { 0 } else { '\n' } }
     let quit = false
     if !opts.separate || opts.files.is_empty() {
@@ -91,8 +91,7 @@ priv fn run(script: Script, opts: Options, mut matcher: Matcher, mut files: Vec<
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Random } {
-    provide { Rx, Characters, InPlace } {
-        Rx.init_locale()
+    provide { InPlace } {
         let utf8 = utf8_locale()
         let .Some(opts) = cli_options(utf8) else { return 1 }
         if opts.info { return opts.info_status }
@@ -100,7 +99,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc,
         if !sandbox_allows(script, opts) { return 1 }
         let compile_status: u8 = 1
         let .Some(matcher) = compile_cli_regex(script, opts, utf8, mut compile_status) else { return compile_status }
-        defer free_regex()
         // Inspection shares normal option, sandbox and regex validation. Stop
         // before prepare_files: even an unreachable w would truncate its file.
         if opts.inspection is .Check { return 0 }
