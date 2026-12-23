@@ -1,0 +1,70 @@
+namespace bsed
+
+@derive(Copy)
+priv enum Address {
+    All
+    Number(u64)
+    Last
+}
+
+priv enum Command {
+    Empty
+    Print
+    Delete
+    Quit
+    Substitute(str, str, bool)
+}
+
+priv struct Script {
+    address: Address
+    command: Command
+}
+
+// Until a regex engine is in place, reject metacharacters rather than
+// silently treating a regular expression as literal text.
+priv fn substitution(text: str) -> Option<Command> {
+    let parts = text.split("/")
+    if parts.len() != 4 || parts[0] != "s" || parts[1].is_empty() { return .None }
+    if parts[3] != "" && parts[3] != "g" { return .None }
+    for token in [".", "[", "*", "^", "$", "\\", "\n"] {
+        if parts[1].contains(token) { return .None }
+    }
+    if parts[2].contains("&") || parts[2].contains("\\") { return .None }
+    .Some(.Substitute(parts[1].clone(), parts[2].clone(), parts[3] == "g"))
+}
+
+priv fn parse(text: str) -> Option<Script> {
+    if text.is_empty() { return .Some(Script { address: .All, command: .Empty }) }
+    let start: u64 = 0
+    let address: Address = .All
+    if text.starts_with("$") {
+        address = .Last
+        start = 1
+    } else {
+        while start < text.len() && text.byte(start) >= '0' && text.byte(start) <= '9' {
+            start += 1
+        }
+        if start > 0 {
+            let number = std.num.parse_u64(text[..start]) ?? 0
+            if number == 0 { return .None }
+            address = .Number(number)
+        }
+    }
+    let rest = text[start..].clone()
+    let command: Command = match rest {
+        "p" => .Print,
+        "d" => .Delete,
+        "q" => .Quit,
+        _ => {
+            let .Some(sub) = substitution(rest) else { return .None }
+            sub
+        },
+    }
+    .Some(Script { address, command })
+}
+
+test "reject invalid addresses and unsupported patterns" {
+    for text in ["0p", "1", "2,5d", "s//x/", "s/a*/x/", "s/a/b/i", "s/a/&/"] {
+        assert parse(text) is .None
+    }
+}
