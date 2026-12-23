@@ -44,10 +44,15 @@ def main():
             fixtures(folder, count)
             results.append([measure(exe, folder, c) for c in cases])
     print('Blood release heap allocations / bytes / buffer copies (65536 -> 131072 rows)')
+    # Compiling the general matcher and capture machine costs more once
+    # per process. Doubling the input must still leave all counters flat.
+    compile_limits = {'ere-alt': (416, 48), 'utf8-ere': (272, 16)}
     failed = []
     for case, small, large in zip(cases, *results):
         print(f'{case[0]:10s} {small} -> {large}')
-        if small != large or not 0 < large[0] <= 96 or not 0 < large[1] <= 2**22 or not 0 <= large[2] <= 1:
+        allocs, copies = compile_limits.get(case[0], (96, 1))
+        if (small != large or not 0 < large[0] <= allocs or not 0 < large[1] <= 2**22
+                or not 0 <= large[2] <= copies):
             failed.append(case[0])
     if failed and not args.observe:
         raise SystemExit('unexpected allocation/copy counts: ' + ', '.join(failed))

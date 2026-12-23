@@ -16,7 +16,7 @@ import time
 from upstream import gnu
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = '0faf318d20b078746a1fb634285de5c93c016b17'
+BASE = '34ff70a1beab71973500be02dac54833b10f4bab'  # last C-backed editor
 MIB = 1 << 20
 UTF8 = 'en_US.UTF-8'
 # name, arguments, fixture, locale, GNU-only. No editor-specific script rewrites.
@@ -27,6 +27,10 @@ CASES = [
     ('sub', ['s/abc/xyz/g'], 'rows', 'C', False),
     ('miss', ['s/missing/xyz/g'], 'rows', 'C', False),
     ('ere', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'], 'rows', 'C', False),
+    # Alternation excludes the straight-line byte VM. Both scripts require
+    # subgroup offsets, not just the span returned by the linear matcher.
+    ('ere-alt', ['-E', r's/(alpha|beta):([0-9]+)/\2=\1/g'], 'rows', 'C', False),
+    ('utf8-ere', ['-E', r's/(é|β)(.)/\2\1/g'], 'utf8', UTF8, False),
     ('backref', [r's/\(a.*\)\1/z/'], 'rows', 'C', False),
     ('hold', ['h;s/alpha/A/;x;G'], 'rows', 'C', False),
     ('exchange', ['-n', 'x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;x;p'], 'rows', 'C', False),
@@ -163,7 +167,7 @@ def main():
     ap.add_argument('--rounds', type=int, default=6)
     ap.add_argument('--only', nargs='+', choices=[case[0] for case in CASES])
     ap.add_argument('--gnu', type=Path, help='existing GNU sed 4.10 binary instead of cached source build')
-    ap.add_argument('--baseline', type=Path, help='existing 0faf318 release executable')
+    ap.add_argument('--baseline', type=Path, help='existing release executable instead of building 34ff70a')
     ap.add_argument('--variants', action='store_true', help='also evaluate compiler configurations')
     ap.add_argument('--local', action='store_true', help='compare only baseline and candidate')
     args = ap.parse_args()
@@ -205,9 +209,10 @@ def main():
         fixtures(data, args.rows)
         report = dict(platform=platform.platform(), blood=sp.check_output(['blood', '--version'], text=True).strip(),
                       revision=sp.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
-                      baseline=BASE, rows=args.rows, rounds=args.rounds,
+                      baseline=None if args.baseline else BASE, rows=args.rows, rounds=args.rounds,
                       dirty=bool(sp.check_output(['git', 'status', '--porcelain'], cwd=ROOT)),
-                      binaries={k: digest(v) for k, v in editors.items()}, results={})
+                      binaries={k: digest(v) for k, v in editors.items()},
+                      binary_bytes={k: v.stat().st_size for k, v in editors.items()}, results={})
         cases = [c for c in CASES if not args.only or c[0] in args.only]
         try:
             compare(editors, cases, data, args.rounds, report)
