@@ -41,6 +41,7 @@ priv struct Matcher {
     nul_lines: Vec<bool> = []
     record_begin: u64 = 0
     programs: Vec<Option<Bre>>
+    retries: Vec<BreRetry> = []
 }
 
 // Keep bracket contents opaque, including a literal initial ] and the
@@ -288,7 +289,7 @@ priv fn search(mut matcher: Matcher, index: u64, fold: bool, line: [u8], start: 
         }
         if matcher.byte_line {
             if !Rx.valid(id, pairs.len() / 2 - 1) { return -1 }
-            return exec_bre(program, line, start, mut pairs)
+            return exec_bre(program, line, start, mut pairs, mut matcher.retries)
         }
     }
     if matcher.nul_lines[id - 1] {
@@ -555,6 +556,27 @@ test "BSD uses unenhanced Darwin BREs and literal zero in replacements" {
         assert substitute(mut matcher, sub, "A", mut out) == 0
         assert substitute(mut matcher, sub, "a", mut out) == 1
         assert std.bytes.eq(out, "0a")
+        free_regex()
+    }
+}
+
+test "BRE backreference search reuses matcher retry scratch across records" {
+    if !std.os.macos() { return }
+    provide { Rx } {
+        let script = Script { steps: [], expressions: [Expression { source: r#"^\(a*\)\(a*\)\1$"# }] }
+        let .Some(matcher) = compile_regex(script, false, true) else { assert false; return }
+        let out = std.bytes.Bytes.new()
+        let sub = Sub { regex: 1, replacement: std.bytes.of_str("&"), global: true }
+        // Warm the output buffer and retry stack before counting allocations.
+        assert substitute(mut matcher, sub, "aaaa", mut out) == 1
+        assert std.bytes.eq(out, "aaaa")
+        let before = std.perf.heap_allocs()
+        let ok: u64 = 0
+        for _ in 0..64 {
+            ok += substitute(mut matcher, sub, "aaaa", mut out).to_u64()
+        }
+        assert std.u64.black_box(ok) == 64
+        assert std.perf.heap_allocs() == before
         free_regex()
     }
 }

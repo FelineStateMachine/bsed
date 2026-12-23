@@ -206,7 +206,7 @@ priv struct BreRetry {
     stride: u64
 }
 
-priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
+priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64], mut retries: Vec<BreRetry>) -> i32 {
     if start > line.len() || (bre.anchored && start != 0) { return 0 }
     // No branches: mandatory literals must occur in order. Scan disjoint
     // spans, stopping at the last required byte (important for global s).
@@ -221,7 +221,7 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
         }
     }
     let caps: [u64; 20] = [0; 20]
-    let retries: Vec<BreRetry> = []
+    retries.clear()
     // Limit exponential searches, counting both instructions and bytes.
     let budget = 10000000 + 16 * line.len()
     let begin = start
@@ -300,20 +300,22 @@ priv fn exec_bre(bre: Bre, line: [u8], start: u64, mut pairs: [u64]) -> i32 {
 test "BRE empty backreferences and anchors at absolute offsets" {
     let .Some(bre) = compile_bre(r#"^\(a*\)b*\1$"#) else { assert false; return }
     let pairs: [u64; 4] = [9; 4]
-    assert exec_bre(bre, "bb", 0, mut pairs) == 1
+    let retries: Vec<BreRetry> = []
+    assert exec_bre(bre, "bb", 0, mut pairs, mut retries) == 1
     assert pairs[0] == 0 && pairs[1] == 2 && pairs[2] == 0 && pairs[3] == 0
-    assert exec_bre(bre, "bb", 1, mut pairs) == 0
-    assert exec_bre(bre, "bba", 0, mut pairs) == 0
-    assert exec_bre(bre, "", 0, mut pairs) == 1
+    assert exec_bre(bre, "bb", 1, mut pairs, mut retries) == 0
+    assert exec_bre(bre, "bba", 0, mut pairs, mut retries) == 0
+    assert exec_bre(bre, "", 0, mut pairs, mut retries) == 1
 }
 
 test "BRE prefer longest overall before greedy capture priority" {
     let .Some(bre) = compile_bre(r#"a*\(a*\)b\1"#) else { assert false; return }
     let pairs: [u64; 6] = [0; 6]
-    assert exec_bre(bre, "xaaabaaa!", 0, mut pairs[..4]) == 1
+    let retries: Vec<BreRetry> = []
+    assert exec_bre(bre, "xaaabaaa!", 0, mut pairs[..4], mut retries) == 1
     assert pairs[0] == 1 && pairs[1] == 8 && pairs[2] == 1 && pairs[3] == 4
     let .Some(tie) = compile_bre(r#"\(a*\)\(a*\)\1"#) else { assert false; return }
-    assert exec_bre(tie, "aaaa", 0, mut pairs) == 1
+    assert exec_bre(tie, "aaaa", 0, mut pairs, mut retries) == 1
     assert pairs[0] == 0 && pairs[1] == 4 && pairs[2] == 0 && pairs[3] == 2
     assert pairs[4] == 2 && pairs[5] == 2
 }
@@ -321,11 +323,12 @@ test "BRE prefer longest overall before greedy capture priority" {
 test "BRE retries use whole reference strides including zero" {
     let .Some(bre) = compile_bre(r#"\([a-z]\{2\}\)\1\{1,3\}ab$"#) else { assert false; return }
     let pairs: [u64; 2] = [0; 2]
-    assert exec_bre(bre, "xababab", 1, mut pairs) == 1
+    let retries: Vec<BreRetry> = []
+    assert exec_bre(bre, "xababab", 1, mut pairs, mut retries) == 1
     assert pairs[0] == 1 && pairs[1] == 7
-    assert exec_bre(bre, "xabab", 0, mut pairs) == 0
+    assert exec_bre(bre, "xabab", 0, mut pairs, mut retries) == 0
     let .Some(empty) = compile_bre(r#"\([^]x]*\)\1*x"#) else { assert false; return }
-    assert exec_bre(empty, "]x", 0, mut pairs) == 1
+    assert exec_bre(empty, "]x", 0, mut pairs, mut retries) == 1
     assert pairs[0] == 1 && pairs[1] == 2
 }
 
@@ -338,35 +341,44 @@ test "BRE leave other patterns to libc" {
 test "BRE mandatory literals reject long misses without exhausting search" {
     let .Some(bre) = compile_bre(r#"\(a*\)\1b"#) else { assert false; return }
     let pairs: [u64; 4] = [0; 4]
+    let retries: Vec<BreRetry> = []
     let line: [u8; 16384] = ['a'; 16384]
-    assert exec_bre(bre, line[..768], 0, mut pairs) == 0
-    assert exec_bre(bre, line, 0, mut pairs) == 0
+    assert exec_bre(bre, line[..768], 0, mut pairs, mut retries) == 0
+    assert exec_bre(bre, line, 0, mut pairs, mut retries) == 0
     line[16383] = 'b'
-    assert exec_bre(bre, line, 0, mut pairs) == 1
+    assert exec_bre(bre, line, 0, mut pairs, mut retries) == 1
     assert pairs[0] == 1 && pairs[1] == 16384 && pairs[2] == 1 && pairs[3] == 8192
 }
 
 test "BRE literal filter respects bounds and optional atoms" {
     let .Some(bre) = compile_bre(r#"\(x*\)\1y\{0,1\}z\{2\}"#) else { assert false; return }
     let pairs: [u64; 2] = [0; 2]
-    assert exec_bre(bre, "xxzz", 0, mut pairs) == 1
+    let retries: Vec<BreRetry> = []
+    assert exec_bre(bre, "xxzz", 0, mut pairs, mut retries) == 1
     assert pairs[0] == 0 && pairs[1] == 4
-    assert exec_bre(bre, "zz", 1, mut pairs) == 0
+    assert exec_bre(bre, "zz", 1, mut pairs, mut retries) == 0
 }
 
 test "BRE reports budget exhaustion separately from a miss" {
     let .Some(bre) = compile_bre(r#"^\(a*a*a*a*a*a*\)\1$"#) else { assert false; return }
-    let pairs: [u64; 2] = [0; 2]
+    let pairs: [u64; 4] = [0; 4]
+    let retries: Vec<BreRetry> = []
     let line: [u8; 63] = ['a'; 63]
-    assert exec_bre(bre, line, 0, mut pairs) == -2
+    assert exec_bre(bre, line, 0, mut pairs, mut retries) == -2
+    // An exhausted call leaves retries on the stack; the next call must
+    // clear the reused scratch and still report fresh captures.
+    let .Some(after) = compile_bre(r#"\(a*\)\1b"#) else { assert false; return }
+    assert exec_bre(after, "aab", 0, mut pairs, mut retries) == 1
+    assert pairs[0] == 0 && pairs[1] == 3 && pairs[2] == 0 && pairs[3] == 1
 }
 
 test "ERE backreference anchors choose leftmost longest end" {
     let .Some(no) = compile_ere_bre(r#"^(.?)(.?).?\2\1$"#) else { assert false; return }
     let pairs: [u64; 6] = [0; 6]
-    assert exec_bre(no, "ab", 0, mut pairs) == 0
+    let retries: Vec<BreRetry> = []
+    assert exec_bre(no, "ab", 0, mut pairs, mut retries) == 0
     let .Some(bre) = compile_ere_bre(r#"^(.?)(.?).?\2\1"#) else { assert false; return }
-    assert exec_bre(bre, "ab", 0, mut pairs) == 1
+    assert exec_bre(bre, "ab", 0, mut pairs, mut retries) == 1
     assert pairs[0] == 0 && pairs[1] == 1
     assert pairs[2] == 0 && pairs[3] == 0 && pairs[4] == 0 && pairs[5] == 0
 }
@@ -374,16 +386,17 @@ test "ERE backreference anchors choose leftmost longest end" {
 test "ERE atom bounds, escapes and nullable captures" {
     let .Some(bound) = compile_ere_bre(r#"^(a{2})\1$"#) else { assert false; return }
     let pairs: [u64; 4] = [0; 4]
-    assert exec_bre(bound, "aaaa", 0, mut pairs) == 1
+    let retries: Vec<BreRetry> = []
+    assert exec_bre(bound, "aaaa", 0, mut pairs, mut retries) == 1
     assert pairs[0] == 0 && pairs[1] == 4 && pairs[2] == 0 && pairs[3] == 2
     let .Some(lit) = compile_ere_bre(r#"^a{1,2}(b\.)\1$"#) else { assert false; return }
-    assert exec_bre(lit, "aab.b.", 0, mut pairs) == 1
+    assert exec_bre(lit, "aab.b.", 0, mut pairs, mut retries) == 1
     assert pairs[2] == 2 && pairs[3] == 4
     let .Some(plus) = compile_ere_bre(r#"^(a+)\1$"#) else { assert false; return }
-    assert exec_bre(plus, "aaaa", 0, mut pairs) == 1
+    assert exec_bre(plus, "aaaa", 0, mut pairs, mut retries) == 1
     assert pairs[2] == 0 && pairs[3] == 2
     let .Some(empty) = compile_ere_bre(r#"^(a*)\1$"#) else { assert false; return }
-    assert exec_bre(empty, "aaaa", 0, mut pairs) == 1
+    assert exec_bre(empty, "aaaa", 0, mut pairs, mut retries) == 1
     assert pairs[2] == 0 && pairs[3] == 2
 }
 
@@ -399,4 +412,21 @@ test "ERE fallback declines alternation, repeated groups and unsupported syntax"
     ] {
         assert compile_ere_bre(src) is .None
     }
+}
+
+test "BRE retry scratch stays allocation-free after warmup" {
+    let .Some(bre) = compile_bre(r#"\(a*\)\(a*\)\1"#) else { assert false; return }
+    let pairs: [u64; 4] = [0; 4]
+    let retries: Vec<BreRetry> = []
+    // One call grows the reusable stack. Later records only clear and reuse it.
+    assert exec_bre(bre, "aaaa", 0, mut pairs, mut retries) == 1
+    assert pairs[0] == 0 && pairs[1] == 4 && pairs[2] == 0 && pairs[3] == 2
+    let before = std.perf.heap_allocs()
+    let ok: u64 = 0
+    for _ in 0..128 {
+        ok += exec_bre(bre, "aaaa", 0, mut pairs, mut retries).to_u64()
+    }
+    assert std.u64.black_box(ok) == 128
+    assert pairs[0] == 0 && pairs[1] == 4 && pairs[2] == 0 && pairs[3] == 2
+    assert std.perf.heap_allocs() == before
 }
