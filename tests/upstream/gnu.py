@@ -98,7 +98,7 @@ def run(src, binary, reports):
     actual = check(src, reports, 'gnu')
     results = []
     for name, status in actual.items():
-        results.append(dict(suite='gnu', name=name, status=status,
+        results.append(dict(suite='gnu', name=name, status=status, control=control[name],
                             detail=f'control={control[name]}; see gnu/{name}.log'))
     sections(src, results)
     (reports / 'gnu.json').write_text(json.dumps(results, indent=2) + '\n')

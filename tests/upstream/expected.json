@@ -1,0 +1,246 @@
+{
+  "gnu-control": {
+    "cases": 75,
+    "skip": [
+      "bug32082.sh",
+      "bug32271-2.sh",
+      "bug80573.sh",
+      "inplace-selinux.sh",
+      "invalid-mb-seq-UMR.sh",
+      "mb-charclass-non-utf8.sh",
+      "newline-dfa-bug.sh",
+      "obinary.sh",
+      "read-error-stale-errno.sh",
+      "regex-max-int.sh",
+      "title-case.sh"
+    ]
+  },
+  "gnu": {
+    "cases": 75,
+    "fail": [
+      "help-version.sh",
+      "help.sh"
+    ]
+  },
+  "gnu-bsd": {
+    "cases": 88
+  },
+  "busybox": {
+    "cases": 96,
+    "fail": [
+      "sed 2d;2,1p (gnu compat)",
+      "sed lie-to-autoconf",
+      "sed with N skipping lines past ranges on next cmds"
+    ]
+  },
+  "toybox": {
+    "cases": 111,
+    "fail": [
+      "'y/a\\bc/de\\f/'",
+      "-z x NOEOL",
+      "c empty continuation",
+      "s///x",
+      "skip start of range"
+    ]
+  },
+  "freebsd": {
+    "cases": 172,
+    "skip": [
+      "sed2_test/bracket_y"
+    ],
+    "fail": [
+      "legacy/inplace1",
+      "legacy/inplace2",
+      "legacy/inplace3",
+      "legacy/inplace4",
+      "legacy/inplace5",
+      "multi/8.22",
+      "multi/9.5",
+      "sed2_test/escape_subst",
+      "sed2_test/hex_subst"
+    ]
+  },
+  "netbsd": {
+    "cases": 9,
+    "fail": [
+      "t_sed/escapes_in_re",
+      "t_sed/escapes_in_subst"
+    ]
+  },
+  "openbsd": {
+    "cases": 14,
+    "fail": [
+      "inplace",
+      "inplace2",
+      "inplace3",
+      "sedtest",
+      "substitute"
+    ]
+  },
+  "uutils-control": {
+    "cases": 630,
+    "skip": [
+      "diagnostics_stay_out_of_the_way_of_scripts/1",
+      "diagnostics_stay_out_of_the_way_of_scripts/2",
+      "diagnostics_stay_out_of_the_way_of_scripts/3",
+      "read_one_line_with_r_command_is_non_posix",
+      "sandbox_rejects_read_one_line_command",
+      "test_e_command_rejected_with_sandbox_no_side_effect",
+      "test_e_command_with_arg_runs_real_shell_command",
+      "test_fancy_regex_error/captures",
+      "test_fancy_regex_error/captures_iter",
+      "test_fancy_regex_error/find",
+      "test_fancy_regex_error/is_match",
+      "test_help_mentions_uutils",
+      "test_posix_rejects_gnu_commands_and_addresses",
+      "test_step_match_starts_range",
+      "test_version",
+      "test_write_file_failure",
+      "write_dev_stdout_with_in_place",
+      "write_first_line_with_w_command_is_non_posix"
+    ],
+    "fail": [
+      "diagnostics_can_point_past_the_end_of_the_line",
+      "diagnostics_count_columns_in_bytes_like_the_message",
+      "diagnostics_keep_tabs_and_widen_the_gutter",
+      "diagnostics_line_up_under_wide_characters",
+      "diagnostics_reach_errors_raised_after_the_line_was_read",
+      "diagnostics_skip_scripts_that_are_not_utf8",
+      "diagnostics_underline_a_wide_character_across_its_columns",
+      "diagnostics_underline_the_invalid_back_reference",
+      "diagnostics_underline_the_invalid_back_reference_on_a_later_line",
+      "diagnostics_underline_the_offending_character",
+      "diagnostics_underline_the_second_number_flag",
+      "filename_non_posix",
+      "in_place_edit_detached_suffix_is_not_suffix/bak_suffix",
+      "in_place_edit_detached_suffix_is_not_suffix/empty_suffix",
+      "in_place_edit_detached_suffix_is_not_suffix/script_as_input",
+      "list_embedded_newline",
+      "list_unicode",
+      "pattern_clear_with_z_is_non_posix",
+      "regex_quantifier_invalid/ere_unmatched_brace_2",
+      "sandbox_rejects_first_line_write_command",
+      "sandbox_rejects_read_command",
+      "sandbox_rejects_subst_write_flag",
+      "sandbox_rejects_write_command",
+      "subst_backref_with_non_ascii_pattern_rejected_in_c_locale",
+      "test_addr0_non_posix",
+      "test_addr0_second_re_only",
+      "test_addr0_second_required",
+      "test_addr0_step_zero/1",
+      "test_addr0_step_zero/2",
+      "test_branch_no_sub_non_posix",
+      "test_comma_without_second_address/command",
+      "test_comma_without_second_address/end_of_script",
+      "test_comma_without_second_address/space_then_command",
+      "test_control_backslash_escape",
+      "test_duplicate_label",
+      "test_e_command_rejected_with_posix",
+      "test_e_command_rejected_with_sandbox",
+      "test_empty_regex_address_rejects_modifiers/1",
+      "test_empty_regex_address_rejects_modifiers/2",
+      "test_empty_regex_address_rejects_modifiers/3",
+      "test_empty_text_commands_fail/1",
+      "test_empty_text_commands_fail/2",
+      "test_empty_text_commands_fail/3",
+      "test_ere_quantifier_without_preceding_atom/interval_first",
+      "test_ere_quantifier_without_preceding_atom/plus_after_inner_caret",
+      "test_ere_quantifier_without_preceding_atom/plus_first",
+      "test_ere_quantifier_without_preceding_atom/question_first",
+      "test_ere_quantifier_without_preceding_atom/star_after_alternation",
+      "test_ere_quantifier_without_preceding_atom/star_after_caret",
+      "test_ere_quantifier_without_preceding_atom/star_after_dollar",
+      "test_ere_quantifier_without_preceding_atom/star_after_group_open",
+      "test_ere_quantifier_without_preceding_atom/star_first",
+      "test_ere_quantifier_without_preceding_atom/subst_plus_after_alternation",
+      "test_ere_quantifier_without_preceding_atom/subst_star_after_caret",
+      "test_ere_quantifier_without_preceding_atom/subst_star_first",
+      "test_error_at_end_of_script_file_keeps_its_position",
+      "test_error_at_end_of_script_keeps_its_position",
+      "test_incomplete_test_command_posix",
+      "test_invalid_backreference",
+      "test_invalid_unicode_escape_does_not_panic/replacement_above_max",
+      "test_invalid_unicode_escape_does_not_panic/replacement_surrogate",
+      "test_invalid_unicode_escape_is_the_bare_letter",
+      "test_invalid_version/newer_major",
+      "test_invalid_version/newer_minor",
+      "test_invalid_version/non_numeric_minor",
+      "test_missing_address_re",
+      "test_missing_script_argument",
+      "test_missing_substitute_re",
+      "test_multiple_input_files",
+      "test_no_arguments",
+      "test_posix_l_takes_one_address",
+      "test_posix_reject_flags",
+      "test_posix_text_command_errors",
+      "test_q_rejects_two_addresses/1",
+      "test_q_rejects_two_addresses/2",
+      "test_step_end_non_posix",
+      "test_step_match_non_posix",
+      "test_step_match_zero_zero_range_start",
+      "test_step_non_numeric/step_end",
+      "test_step_non_numeric/step_match",
+      "test_step_without_number_at_end_of_line",
+      "test_subst_e_flag_rejected_with_posix",
+      "test_subst_e_flag_rejected_with_sandbox",
+      "test_trailing_backslash_c_in_delimited_string_does_not_panic/substitute",
+      "test_trailing_backslash_c_in_delimited_string_does_not_panic/transliterate",
+      "test_undefined_label",
+      "test_unmatched_brace_points_at_the_address_of_the_block/line_address",
+      "test_unmatched_brace_points_at_the_address_of_the_block/negated_last_line_address",
+      "test_unmatched_brace_points_at_the_innermost_block",
+      "test_unmatched_brace_points_at_the_open_block",
+      "test_unterminated_s_or_y_command/bare_s",
+      "test_unterminated_s_or_y_command/bare_y",
+      "test_unterminated_s_or_y_command/s_after_command",
+      "test_unterminated_s_or_y_command/s_with_address",
+      "test_unterminated_s_or_y_command/y_in_block",
+      "trans_raw_invalid_script_byte_rejected_in_c_utf8_locale",
+      "trans_utf8_escape_in_c_utf8_locale"
+    ]
+  },
+  "uutils": {
+    "cases": 630,
+    "fail": [
+      "in_place_edit_symlink_replaced_when_not_following",
+      "in_place_edit_symlink_replaced_with_backup"
+    ]
+  },
+  "differential": {
+    "cases": 2000
+  },
+  "macos": {
+    "cases": 2000
+  },
+  "ere": {
+    "cases": 1200,
+    "fail": [
+      "seed490/1111",
+      "seed490/1180",
+      "seed490/212",
+      "seed490/223",
+      "seed490/279",
+      "seed490/283",
+      "seed490/328",
+      "seed490/337",
+      "seed490/37",
+      "seed490/383",
+      "seed490/40",
+      "seed490/408",
+      "seed490/468",
+      "seed490/49",
+      "seed490/528",
+      "seed490/531",
+      "seed490/582",
+      "seed490/615",
+      "seed490/686",
+      "seed490/719",
+      "seed490/8",
+      "seed490/819",
+      "seed490/934"
+    ],
+    "reference_timeout": [
+      "seed490/424"
+    ]
+  }
+}

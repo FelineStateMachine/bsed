@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+# Use the complete matrix, including Apple's sed and paired GNU controls.
+if [ "$(uname -s)" != Darwin ]; then
+    echo 'The full bsed compatibility matrix requires macOS.' >&2
+    exit 1
+fi
+unset BSED_MODE POSIXLY_CORRECT
+blood pkg fetch
+just test
+just perf-check
+python3 -B tests/upstream/run.py --ci

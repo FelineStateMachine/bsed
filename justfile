@@ -22,6 +22,7 @@ test: build
     python3 -B tests/cli/writebuf.py ./bsed
     python3 -B tests/cli/bsd.py ./bsed
     sh tests/cli/completions.sh
+    python3 -B tests/upstream/test_ci.py
 
 # Opt-in vendor compatibility matrix (downloads pinned upstream sources).
 [positional-arguments]

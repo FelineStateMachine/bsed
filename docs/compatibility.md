@@ -154,6 +154,23 @@ blood pkg fetch
 just compat --uutils-control
 ```
 
+### Forge CI
+
+On macOS, `forge attest` runs [`.forge/ci`](../.forge/ci) locally in a
+worktree, fetching the pinned Blood dependency and running `just test`, `just
+perf-check`, and the full upstream matrix with GNU and uutils controls. Unlike
+local `just test`, the compatibility run may download and execute unsandboxed
+code.
+
+CI rejects missing cases, errors, candidate timeouts, and new failures or
+skips. Known per-case exceptions, including a GNU reference timeout, live in
+[`tests/upstream/expected.json`](../tests/upstream/expected.json); `just
+compat --strict` rejects even known failures.
+
+`.forge/ci` writes per-suite counts (`compat.gnu.pass`, etc.), including
+controls, to `$FORGE_METRICS`, keeping reference timeouts separate. `forge
+push` shares the signed result to surface those metrics on Insights.
+
 ### Runner options, cache, and reports
 
 - **Dialect override:** Default `auto` mode uses the table above. Pass

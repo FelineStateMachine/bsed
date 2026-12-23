@@ -75,7 +75,7 @@ def compare(candidate, reference, suite, count, work):
                             f'got {got.stdout!r}, exit {got.returncode}, stderr {got.stderr!r}')
         except sp.TimeoutExpired as exc:
             role = 'reference' if exc.cmd[0] == reference else 'candidate'
-            case.update(status='timeout', detail=f'{role} timeout: {args!r}')
+            case.update(status='timeout', role=role, detail=f'{role} timeout: {args!r}')
         yield case
 
 
@@ -90,7 +90,15 @@ def main():
     parser.add_argument('--cache', type=Path, default=Path('.compat/cache'))
     parser.add_argument('--reports', type=Path, default=Path('.compat/results'))
     parser.add_argument('--strict', action='store_true', help='exit 1 on any mismatch')
+    parser.add_argument('--ci', action='store_true',
+                        help='check the full macOS matrix and export Forge metrics')
     args = parser.parse_args()
+    if args.ci:
+        if sys.platform != 'darwin' or args.mode != 'auto' or args.cases or args.only != list(ADAPTERS):
+            parser.error('--ci requires macOS, automatic modes and the full default matrix')
+        args.uutils_control = True
+        metrics = os.environ.pop('FORGE_METRICS', None)
+        cases = []
     binary, cache, reports = (p.resolve() for p in (args.editor, args.cache, args.reports))
     if not binary.is_file() or not os.access(binary, os.X_OK) or (args.cases is not None and args.cases < 1):
         parser.error('need an executable editor and positive case count')
@@ -157,11 +165,17 @@ def main():
                     item['control'] = oracle[item['name']]
                 result.write_text(json.dumps(items, indent=2) + '\n')
                 print(f'  uutils-control: {dict(Counter(oracle.values()))}', flush=True)
+            if args.ci:
+                cases.extend(items)
             for suite in dict.fromkeys(x['suite'] for x in items):
                 counts = Counter(x['status'] for x in items if x['suite'] == suite)
                 print(f'  {suite}: {dict(counts)}', flush=True)
                 rows.append(dict(suite=suite, mode=mode, **counts))
             (run / 'summary.json').write_text(json.dumps(rows, indent=2) + '\n')
+    if args.ci:
+        from ci import check
+        if not check(cases, metrics):
+            return 1
     return int(args.strict and any(set(r) - {'suite', 'mode', 'pass', 'skip'} for r in rows))
 
 
