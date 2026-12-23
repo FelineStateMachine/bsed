@@ -5,7 +5,7 @@ namespace bsed
 priv fn before_read(script: Script, mut input: Input, mut out: Output)
     needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, InPlace } fails { std.sys.IoError } {
     if !out.queued.is_empty() { drain_queue(script, mut out)? }
-    if out.data.is_empty() { return }
+    if out.data.is_empty() && out.dest_buf.is_empty() { return }
     // A buffered fragment is not a complete next record. Flush before
     // read_line can block on a refill, including on a half-written pipe.
     // next_delimiter caches its scan for read_line to reuse.

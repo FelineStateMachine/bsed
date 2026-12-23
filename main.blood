@@ -36,7 +36,7 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
         RegexError { budget } => {
             // Output already produced belongs to the caller even on a later
             // script error. An in-place transaction, however, must abort.
-            if !opts.inplace { flush_prior(mut out) }
+            if !opts.inplace { flush_prior(mut out) } else { flush_dest_prior(mut out) }
             if budget {
                 std.sys.Stdio.eprintln("bsed: regular expression exceeded backtracking limit")
             } else if opts.gnu_cli && matcher.last == 0 {
@@ -47,10 +47,11 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
             1
         },
         DestinationError { .. } => {
-            if !opts.inplace { flush_prior(mut out) }
+            if !opts.inplace { flush_prior(mut out) } else { flush_dest_prior(mut out) }
             2
         },
         std.sys.IoError { kind, .. } => {
+            flush_dest_prior(mut out)
             std.sys.Stdio.eprintln("bsed: output: ${kind.message()}")
             2
         },
@@ -70,7 +71,8 @@ priv fn run_stream(script: Script, opts: Options, operands: Vec<str>, mut matche
 
 priv fn run(script: Script, opts: Options, mut matcher: Matcher, mut files: Vec<Destination>) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, Rx, Characters, InPlace, std.sys.Process } {
-    let out = Output { readers: [], data: std.bytes.Bytes.new(), queued: [], utf8: utf8_locale(),
+    let out = Output { readers: [], data: std.bytes.Bytes.new(),
+        dest_buf: std.bytes.Bytes.new(), direct: opts.lazy || opts.unbuffered, queued: [], utf8: utf8_locale(),
         dialect: opts.dialect, delimiter: if opts.zero { 0 } else { '\n' } }
     let quit = false
     if !opts.separate || opts.files.is_empty() {

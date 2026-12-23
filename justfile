@@ -15,6 +15,7 @@ test: build
     python3 tests/modes.py ./bsed
     python3 tests/follow.py ./bsed
     python3 tests/gnu.py ./bsed
+    python3 tests/writebuf.py ./bsed
     python3 tests/bsd.py ./bsed
 
 # Opt-in vendor compatibility matrix (downloads pinned upstream sources).
@@ -38,3 +39,9 @@ shim mode: build
 [positional-arguments]
 bench *args:
     python3 -B tests/bench.py "$@"
+
+# Native zero-budget tests, deterministic seeds and release allocation scaling.
+perf-check:
+    blood test --release -k steady-state -k 'retry scratch'
+    blood test --release -k seeded --seeds 32
+    python3 -B tests/perf_check.py

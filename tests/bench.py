@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import platform
 import random
-import shutil
 import signal
 import statistics
 import subprocess as sp
