@@ -100,6 +100,32 @@ with tempfile.TemporaryDirectory(prefix='bsed follow ') as directory:
     assert p.stderr and (root / 'dangling').is_symlink()
     assert not list(root.glob('.bsed-*'))
 
+    # Use an explicit e command as a deterministic hook between opening
+    # and committing. Swapping an intermediate link cannot redirect either
+    # the edited file or its backup to the new parent.
+    (root / 'original').mkdir()
+    (root / 'other').mkdir()
+    (root / 'parent').symlink_to('original')
+    (root / 'original/file').write_bytes(b'old')
+    (root / 'other/file').write_bytes(b'untouched')
+    run(['-i.bak', 'e /bin/rm parent && /bin/ln -s other parent\ns/old/new/', 'parent/file'])
+    assert (root / 'parent').readlink() == Path('other')
+    assert (root / 'original/file').read_bytes() == b'new'
+    assert (root / 'original/file.bak').read_bytes() == b'old'
+    assert (root / 'other/file').read_bytes() == b'untouched'
+    assert not (root / 'other/file.bak').exists()
+
+    # Refuse both an in-place modification and an inode replacement. A
+    # failed commit must leave the writer's result and prior backup intact.
+    for change in ('printf changed > edited', 'printf changed > fresh && /bin/mv fresh edited'):
+        (root / 'edited').write_bytes(b'old\n')
+        (root / 'edited.bak').write_bytes(b'prior')
+        p = run(['-i.bak', 'e ' + change, 'edited'], status=2)
+        assert p.stderr and not p.stdout
+        assert (root / 'edited').read_bytes() == b'changed'
+        assert (root / 'edited.bak').read_bytes() == b'prior'
+        assert not list(root.rglob('.bsed-*'))
+
     # The option is GNU-only; other dialects refuse it.
     for mode in ('posix', 'bsd'):
         run(['--follow-symlinks', 'p', 'a'], mode=mode, status=1)
