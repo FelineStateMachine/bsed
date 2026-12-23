@@ -62,12 +62,12 @@ priv fn debug_sub(script: Script, sub: Sub, style: Listing, mut out: std.bytes.B
     if sub.evaluate { out.push_byte('e') }
     if sub.print_after { out.push_byte('p') }
     if sub.numbered { out.push_u64(sub.occurrence) }
-    if !sub.write.is_empty() { out.push_str(if style is .Trace { "w" } else { "w " }); out.push_str(sub.write) }
+    if !sub.write.is_empty() { out.push_str(if style is .Trace { "w" } else { "w " }); show_name(sub.write, style, mut out) }
 }
-priv fn debug_jump_label(script: Script, target: u64, mut out: std.bytes.Bytes) {
+priv fn debug_jump_label(script: Script, target: u64, style: Listing, mut out: std.bytes.Bytes) {
     if target < script.steps.len() {
         let name = script.steps[target].label
-        if !name.is_empty() { out.push_byte(' '); out.push_str(name) }
+        if !name.is_empty() { out.push_byte(' '); show_name(name, style, mut out, true) }
     }
 }
 // GNU keeps the text's terminating newline, giving a blank dump line.
@@ -105,13 +105,13 @@ priv fn debug_function(script: Script, command: Command, style: Listing, mut out
         .Change(text) if !(style is .Trace) => { out.push_str("c\\"); out.push_bytes(text) },
         .Insert(text) => debug_text('i', text, mut out),
         .Change(text) => debug_text('c', text, mut out),
-        .Read(path) | .ReadFirst(path) => { out.push_str("r "); out.push_str(path) },
-        .ReadLine(path) => { out.push_str("R "); out.push_str(path) },
-        .Write(path) => { out.push_str(if style is .Trace { "w" } else { "w " }); out.push_str(path) },
-        .WriteFirst(path) => { out.push_str(if style is .Trace { "W" } else { "W " }); out.push_str(path) },
-        .Branch(target) => { out.push_byte('b'); debug_jump_label(script, target, mut out) },
-        .Test(target) => { out.push_byte('t'); debug_jump_label(script, target, mut out) },
-        .TestNot(target) => { out.push_byte('T'); debug_jump_label(script, target, mut out) },
+        .Read(path) | .ReadFirst(path) => { out.push_str("r "); show_name(path, style, mut out) },
+        .ReadLine(path) => { out.push_str("R "); show_name(path, style, mut out) },
+        .Write(path) => { out.push_str(if style is .Trace { "w" } else { "w " }); show_name(path, style, mut out) },
+        .WriteFirst(path) => { out.push_str(if style is .Trace { "W" } else { "W " }); show_name(path, style, mut out) },
+        .Branch(target) => { out.push_byte('b'); debug_jump_label(script, target, style, mut out) },
+        .Test(target) => { out.push_byte('t'); debug_jump_label(script, target, style, mut out) },
+        .TestNot(target) => { out.push_byte('T'); debug_jump_label(script, target, style, mut out) },
         .Quit(code) => { out.push_byte('q'); debug_exit(code, mut out) },
         .QuietQuit(code) => { out.push_byte('Q'); debug_exit(code, mut out) },
         .List(width) => {
@@ -157,7 +157,7 @@ priv fn format_step(script: Script, step: Step, style: Listing, mut out: std.byt
         if !(step.second is .All) { out.push_byte(','); debug_address(script, step.second, style, mut out) }
     }
     if step.invert { out.push_byte('!') }; if addressed { out.push_byte(' ') }
-    if step.command is .Label { out.push_byte(':'); out.push_str(step.label) } else { debug_function(script, step.command, style, mut out) }
+    if step.command is .Label { out.push_byte(':'); show_name(step.label, style, mut out, true) } else { debug_function(script, step.command, style, mut out) }
 }
 priv fn debug_program(script: Script, mut out: std.bytes.Bytes) {
     out.push_str("SED PROGRAM:\n")

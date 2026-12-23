@@ -32,3 +32,35 @@ priv fn script_bytes(text: str, utf8: bool) -> Vec<u8> {
     if utf8 { return std.bytes.of_str(text) }
     decode_bytes(text).into_vec()
 }
+
+// Preserve printable UTF-8, escaping malformed sequences, terminal controls,
+// line separators and bidirectional overrides. Each step occupies one line.
+priv fn display_line(bytes: [u8], mut out: std.bytes.Bytes, utf8: bool = true) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b >= 32 && b < 127 { out.push_byte(b) }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\t' { out.push_str("\\t") }
+        else {
+            if utf8 && b >= 160 && (try std.bytes.decode_utf8_at(bytes, at)) is .Ok(d) {
+                let c = d.c
+                if c >= 160 && c != 0xfeff && c != 0x200e && c != 0x200f &&
+                    !(c >= 0x2028 && c <= 0x202e) && !(c >= 0x2066 && c <= 0x2069) {
+                    out.push_bytes(bytes[at..at + d.len])
+                    at += d.len
+                    continue
+                }
+            }
+            out.push_str("\\x"); out.push_hex(b.to_u64(), 2, .Lower)
+        }
+        at += 1
+    }
+}
+
+priv fn terminal_text(bytes: [u8], utf8: bool = true) -> str {
+    let out = std.bytes.Bytes.new()
+    display_line(bytes, mut out, utf8)
+    out.into_str_lossy()
+}

@@ -81,4 +81,13 @@ with tempfile.TemporaryDirectory(prefix='bsed inspection ') as directory:
     out = inspect('gnu', '--explain', '-z', '-f', '-', data=b'0r before\ns/a/\x1b[2J\xff/g\nw log\n')
     assert b'NUL' in out and b'0 r before' in out and b'w log' in out and b'\xff' not in out
     assert not Path('log').exists()
+    out = inspect('posix', '--explain', '-f', '-', data=':é\nb é\nr a/b\nw é\n'.encode() + b's/a/b/w \xff\n')
+    assert out.splitlines()[1:] == [b'  :' + 'é'.encode(), '  b é'.encode(), b'  r a/b',
+                                    '  w é'.encode(), b'  s/a/b/w \\xff']
+    out = inspect('gnu', '--explain', '#n\n1!{\ns//abc/g\ni hi\n}')
+    assert b'quiet' in out and b'1! {' in out and b's//abc/g' in out and b'i\\hi' in out
+    out = inspect('gnu', '--explain', '--posix', '')
+    assert out == b'Program (gnu --posix, BRE, LF, auto-print):\n'
+    out = inspect('bsd', '--explain', '-i', '', 'p', 'missing')
+    assert b'separate files, in-place' in out
 print(f'passed {count} inspection cases')
