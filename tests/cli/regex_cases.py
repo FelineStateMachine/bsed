@@ -118,6 +118,21 @@ CORE_BRE = [
 CORE_ERE = [
     ('leftmost-longest', ['-E', r's/a|ab/[&]/g'], b'abab\n', b'[ab][ab]\n'),
     ('alternation', ['-E', r's/ab+|bbc/X/'], b'abbc\n', b'Xc\n'),
+    ('alt-prefix-leftmost',
+     ['-E', r's/a|ab|abc|xab|abz|abcde|bcd/[&]/g'],
+     b'abcde bcd abcd abc ab abz xab xabc',
+     b'[abcde] [bcd] [abc]d [abc] [ab] [abz] [xab] [xab]c'),
+    ('alt-suffix-capture', ['-E', r's/(a|ab|abc)b/[\1]/g'],
+     b'ab abb abcb abxb ababc\n', b'[a] [ab] [abc] [a]xb [a][a]c\n'),
+    ('alt-pair-captures', ['-E', r's/(a|ab)c(d|de)/\2-\1/g'],
+     b'acd abcde abcd acde abc\n', b'd-a de-ab d-ab de-a abc\n'),
+    ('alt-nested-capture', ['-E', r's/(a|(ab)c|ab)(z)?/[\1|\2|\3]/g'],
+     b'abz abcz ab abcx abczz',
+     b'[ab||z] [abc|ab|z] [ab||] [abc|ab|]x [abc|ab|z]z'),
+    ('alt-reuse-address', ['-E', r'/foo|foobar/s//X/g'],
+     b'foo foobar fooz\n', b'X X Xz\n'),
+    ('alt-reuse-capture', ['-E', r's/(ab|abc)/[&]/;s//<&,\1>/'],
+     b'abc ab\n', b'[<abc,abc>] ab\n'),
     ('optional-capture', ['-E', r's/a(b)?/<\1>/g'], b'a ab\n', b'<> <b>\n'),
     ('captures', ['-E', r's/([a-z]+):([0-9]+)/\2=\1/g'], b'a:1 bb:22\n',
      b'1=a 22=bb\n'),
@@ -166,6 +181,8 @@ GNU_CASES = [
     ('plus', [r's/a\+/P/'], b'a+b aaa\n', b'P+b aaa\n'),
     ('question', [r's/a\?/P/'], b'a?b aaa\n', b'P?b aaa\n'),
     ('alternation', [r's/a\|b/P/'], b'a|b ab a\n', b'P|b ab a\n'),
+    ('bre-alternation-prefix', [r's/a\|ab\|abc/[&]/g'],
+     b'abc ab a abcd\n', b'[abc] [ab] [a] [abc]d\n'),
     ('ere-backref', ['-E', r's/(ab)\1/[\1]/'], b'abab x\n', b'[ab] x\n'),
     ('ere-backref-fold', ['-E', r's/(ab)\1/[\1]/i'], b'abAB x\n',
      b'[ab] x\n'),
@@ -242,6 +259,9 @@ run('posix/empty-reuse-fold-backref', [r's/\(a\)/-/;s//[\1]/ig'],
 run('bsd/empty-reuse-fold', [r's/a/a/;s//X/i'], b'A\n', b'A\n', mode='bsd')
 run('bsd/empty-reuse-fold-backref', [r's/\(a\)/-/;s//[\1]/ig'],
     b'ABBA\n', b'ABBA\n', mode='bsd')
+run('posix/fixed-alternative-reuse-fold',
+    ['-E', r's/(foo|foobar)/<\1>/;s//[\1]/i'],
+    b'FOOBAR FooBar fooBAR\n', b'[FOOBAR] FooBar <foo>BAR\n', mode='posix')
 
 # ---------------------------------------------------------------------------
 # BSD unenhanced escapes, replacement differences, and empty-anchor handling.
@@ -264,7 +284,10 @@ run('gnu/zero-replacement', [r's/a/\0&/'], b'a\n', b'aa\n', mode='gnu')
 # GNU malformed-byte handling.  Skipped when no supported UTF-8 locale exists.
 
 E_ACUTE = b'\xc3\xa9'
+E_GRAVE = b'\xc3\xa8'
 E_CAP = b'\xc3\x89'
+ALPHA = b'\xce\xb1'
+BETA = b'\xce\xb2'
 EMOJI = b'\xf0\x9f\x98\x80'
 NBSP = b'\xc2\xa0'
 
@@ -310,6 +333,20 @@ else:
     run('utf8/empty-global-step', [r's/z*/_/g'],
         E_ACUTE + EMOJI + b'a\n',
         b'_' + E_ACUTE + b'_' + EMOJI + b'_a_\n', locale=locale)
+    run('utf8/shared-prefix-alternatives', ['-E', r's/é|è|α|β/X/g'],
+        E_ACUTE + E_GRAVE + ALPHA + BETA + b'a' + E_ACUTE + b'\n',
+        b'XXXXaX\n', locale=locale)
+    run('utf8/scalar-alternative-longest',
+        ['-E', r's/é|éé|😀|😀a/[&]/g'],
+        E_ACUTE * 3 + b' ' + EMOJI + b'a ' + EMOJI + b' ' + E_ACUTE + b'\n',
+        b'[' + E_ACUTE * 2 + b'][' + E_ACUTE + b'] [' + EMOJI +
+        b'a] [' + EMOJI + b'] [' + E_ACUTE + b']\n', locale=locale)
+    run('utf8/alternative-dot-captures',
+        ['-E', r's/(é|β|a)(.)/[\2|\1]/g'],
+        b'a' + E_ACUTE + b' ' + BETA + b'a ' + E_ACUTE + BETA +
+        b' a' + EMOJI + b'\n',
+        b'[' + E_ACUTE + b'|a] [a|' + BETA + b'] [' + BETA + b'|' +
+        E_ACUTE + b'] [' + EMOJI + b'|a]\n', locale=locale)
     run('utf8/bracket-multibyte', [r's/[' + 'é' + r']/X/g'],
         E_ACUTE + b'a' + E_ACUTE + b'\n', b'XaX\n', locale=locale)
     run('utf8/equivalence', [r's/[[=é=]]/X/g'],
@@ -357,6 +394,17 @@ else:
         b'[a]\xc8[b]\n', mode='gnu', locale=locale)
     run('utf8/gnu-invalid-class', [r's/[[:alpha:]]/!/g'], b'a\xc8b\n',
         b'!\xc8!\n', mode='gnu', locale=locale)
+    run('utf8/gnu-invalid-alternatives', ['-E', r's/é|è|α|β/X/g'],
+        b'\xc3a' + E_ACUTE + E_GRAVE + ALPHA + BETA + b'\xff',
+        b'\xc3aXXXX\xff', mode='gnu', locale=locale)
+    run('utf8/gnu-invalid-dot-scalars', [r's/./X/g'],
+        b'a\xc8b ' + E_ACUTE + b' ' + EMOJI + b' \xc3\n',
+        b'X\xc8XXXXXX\xc3\n', mode='gnu', locale=locale)
+    run('utf8/gnu-invalid-alt-dot-capture',
+        ['-E', r's/(é|β)(.)/[\2\1]/g'],
+        E_ACUTE + b'\xc8 ' + BETA + b'\xff\n',
+        E_ACUTE + b'\xc8 ' + BETA + b'\xff\n',
+        mode='gnu', locale=locale)
 
     with tempfile.TemporaryDirectory(prefix='bsed regex ') as directory:
         script = Path(directory) / 'raw-utf8.sed'
